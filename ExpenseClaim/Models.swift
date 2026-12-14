@@ -1,6 +1,8 @@
 import Combine
 import Foundation
+import ImageIO
 import UIKit
+import Vision
 
 enum AttachmentKind: String, Codable {
     case image
@@ -26,12 +28,26 @@ struct Expense: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
 
     static let categories = ["餐饮", "交通", "住宿", "办公", "通讯", "医疗", "其他"]
+
+    static func categorySymbol(_ category: String) -> String {
+        switch category {
+        case "餐饮": return "fork.knife"
+        case "交通": return "car.fill"
+        case "住宿": return "bed.double.fill"
+        case "办公": return "briefcase.fill"
+        case "通讯": return "phone.fill"
+        case "医疗": return "cross.case.fill"
+        default: return "tag.fill"
+        }
+    }
 }
 
 final class ExpenseStore: ObservableObject {
     @Published private(set) var expenses: [Expense] = []
 
     private let fileManager = FileManager.default
+    private let thumbnailCache = NSCache<NSString, UIImage>()
+    private var loadFailed = false
 
     private var documentsURL: URL {
         fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -46,9 +62,17 @@ final class ExpenseStore: ObservableObject {
     }
 
     init() {
+        thumbnailCache.countLimit = 120
         try? fileManager.createDirectory(at: attachmentsURL, withIntermediateDirectories: true)
         load()
+        if !loadFailed {
+            cleanupOrphanAttachments()
+        }
     }
+
+    var totalAmount: Double { expenses.reduce(0) { $0 + $1.amount } }
+    var unreimbursedAmount: Double { expenses.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount } }
+    var reimbursedAmount: Double { expenses.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount } }
 
     func add(_ expense: Expense) {
         expenses.append(expense)
@@ -72,6 +96,22 @@ final class ExpenseStore: ObservableObject {
         save()
     }
 
+    /// Removes the record but keeps attachment files, for undo-delete.
+    func removeRecord(_ expense: Expense) {
+        expenses.removeAll { $0.id == expense.id }
+        save()
+    }
+
+    func deleteAttachmentFiles(for expense: Expense) {
+        expense.attachments.forEach(deleteAttachmentFile)
+    }
+
+    func restore(_ expense: Expense) {
+        guard !expenses.contains(where: { $0.id == expense.id }) else { return }
+        expenses.append(expense)
+        save()
+    }
+
     func toggleReimbursed(_ expense: Expense) {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
         expenses[index].isReimbursed.toggle()
@@ -87,52 +127,274 @@ final class ExpenseStore: ObservableObject {
         return UIImage(contentsOfFile: attachmentURL(for: attachment).path)
     }
 
+    /// Downsampled thumbnail so long lists and PDF export stay fast and light.
+    func thumbnail(for attachment: ExpenseAttachment, maxPixelSize: CGFloat = 360) -> UIImage? {
+        guard attachment.kind == .image else { return nil }
+        let key = "\(attachment.fileName)-\(Int(maxPixelSize))" as NSString
+        if let cached = thumbnailCache.object(forKey: key) {
+            return cached
+        }
+        let url = attachmentURL(for: attachment)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return image(for: attachment)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return image(for: attachment)
+        }
+        let thumbnail = UIImage(cgImage: cgImage)
+        thumbnailCache.setObject(thumbnail, forKey: key)
+        return thumbnail
+    }
+
     func saveAttachment(data: Data, originalName: String, kind: AttachmentKind) throws -> ExpenseAttachment {
         try fileManager.createDirectory(at: attachmentsURL, withIntermediateDirectories: true)
+
+        let storedData: Data
         let ext: String
         switch kind {
         case .image:
-            ext = (originalName as NSString).pathExtension.isEmpty ? "jpg" : (originalName as NSString).pathExtension
+            // Normalize screenshots/photos: fix orientation, cap size, store as JPEG.
+            // This keeps HEIC/PNG screenshots consistent and the app data small.
+            if let normalized = Self.normalizedImageData(from: data) {
+                storedData = normalized
+                ext = "jpg"
+            } else {
+                storedData = data
+                let pathExtension = (originalName as NSString).pathExtension
+                ext = pathExtension.isEmpty ? "jpg" : pathExtension
+            }
         case .pdf:
+            storedData = data
             ext = "pdf"
         }
+
         let fileName = "\(UUID().uuidString).\(ext)"
         let url = attachmentsURL.appendingPathComponent(fileName)
-        try data.write(to: url, options: .atomic)
+        try storedData.write(to: url, options: .atomic)
         return ExpenseAttachment(fileName: fileName, originalName: originalName, kind: kind)
+    }
+
+    private static func normalizedImageData(from data: Data, maxDimension: CGFloat = 2400) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        let longestSide = max(image.size.width, image.size.height)
+        guard longestSide > 0 else { return nil }
+        let scale = min(1, maxDimension / longestSide)
+        let targetSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let normalized = renderer.image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        return normalized.jpegData(compressionQuality: 0.86)
     }
 
     private func deleteAttachmentFile(_ attachment: ExpenseAttachment) {
         try? fileManager.removeItem(at: attachmentURL(for: attachment))
+        thumbnailCache.removeAllObjects()
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: dataURL) else { return }
+        guard fileManager.fileExists(atPath: dataURL.path) else { return }
+        guard let data = try? Data(contentsOf: dataURL) else {
+            loadFailed = true
+            return
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([Expense].self, from: data) {
-            expenses = decoded
+        do {
+            expenses = try decoder.decode([Expense].self, from: data)
+        } catch {
+            // Never silently overwrite a corrupt data file: keep a copy and
+            // block saving until the user reinstalls / data is recovered.
+            loadFailed = true
+            let backupURL = documentsURL.appendingPathComponent("expenses-corrupt-\(Date().expenseFileDateText).json")
+            try? data.write(to: backupURL, options: .atomic)
         }
     }
 
     private func save() {
+        guard !loadFailed else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(expenses) else { return }
+        // Rolling backup of the previous good file.
+        if let previous = try? Data(contentsOf: dataURL) {
+            let backupURL = documentsURL.appendingPathComponent("expenses-backup.json")
+            try? previous.write(to: backupURL, options: .atomic)
+        }
         try? data.write(to: dataURL, options: .atomic)
+    }
+
+    private func cleanupOrphanAttachments() {
+        let referenced = Set(expenses.flatMap { $0.attachments.map(\.fileName) })
+        guard let files = try? fileManager.contentsOfDirectory(atPath: attachmentsURL.path) else { return }
+        for file in files where !referenced.contains(file) {
+            try? fileManager.removeItem(at: attachmentsURL.appendingPathComponent(file))
+        }
     }
 }
 
+// MARK: - OCR amount recognition
+
+struct AmountCandidate: Identifiable, Equatable {
+    let amount: Double
+    let score: Int
+    var id: Double { amount }
+    var isHighConfidence: Bool { score >= 50 }
+}
+
+enum AmountRecognizer {
+    /// Recognizes likely payment amounts from a screenshot/invoice image.
+    static func recognizeAmounts(in imageData: Data) async -> [AmountCandidate] {
+        guard let image = UIImage(data: imageData), let cgImage = image.cgImage else {
+            return []
+        }
+        return await withCheckedContinuation { continuation in
+            let resumeBox = ResumeBox(continuation: continuation)
+            let request = VNRecognizeTextRequest { request, _ in
+                let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+                let lines = observations.compactMap { $0.topCandidates(1).first?.string }
+                resumeBox.resume(returning: parseAmounts(from: lines))
+            }
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = false
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: cgOrientation(from: image.imageOrientation), options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                } catch {
+                    resumeBox.resume(returning: [])
+                }
+            }
+        }
+    }
+
+    private final class ResumeBox {
+        private var continuation: CheckedContinuation<[AmountCandidate], Never>?
+        private let lock = NSLock()
+
+        init(continuation: CheckedContinuation<[AmountCandidate], Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(returning value: [AmountCandidate]) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
+    }
+
+    static func parseAmounts(from lines: [String]) -> [AmountCandidate] {
+        var scored: [(amount: Double, score: Int)] = []
+        let keywords = ["实付", "付款", "支付", "金额", "合计", "总计", "应付", "消费", "¥", "￥", "CNY", "RMB"]
+
+        for line in lines {
+            let normalized = line
+                .replacingOccurrences(of: "，", with: ",")
+                .replacingOccurrences(of: "．", with: ".")
+            let hasKeyword = keywords.contains { normalized.contains($0) }
+            let isExcludedContext = ["订单号", "交易号", "流水号", "卡号", "手机号", "电话", "时间", "日期"].contains { normalized.contains($0) }
+                && !normalized.contains("¥") && !normalized.contains("￥")
+            if isExcludedContext { continue }
+
+            // Numbers like 1,234.56 / 88.00 / 88
+            let pattern = #"(?<![0-9])([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)(?![0-9])"#
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(normalized.startIndex..., in: normalized)
+            for match in regex.matches(in: normalized, range: range) {
+                guard let matchRange = Range(match.range(at: 1), in: normalized) else { continue }
+                let text = String(normalized[matchRange]).replacingOccurrences(of: ",", with: "")
+                guard let amount = Double(text), amount > 0, amount < 1_000_000 else { continue }
+                // Skip likely years / dates / times / phone fragments.
+                if amount >= 2000, amount <= 2100, !text.contains(".") { continue }
+                var score = hasKeyword ? 100 : 0
+                if text.contains(".") { score += 20 }
+                if normalized.contains("¥") || normalized.contains("￥") { score += 30 }
+                scored.append((amount, score))
+            }
+        }
+
+        var seen = Set<Double>()
+        return scored
+            .filter { $0.score >= 20 }
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.amount > rhs.amount
+            }
+            .filter { seen.insert($0.amount).inserted }
+            .prefix(5)
+            .map { AmountCandidate(amount: $0.amount, score: $0.score) }
+    }
+
+    private static func cgOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch orientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+}
+
+// MARK: - Formatting
+
 extension Date {
     var expenseDateText: String {
-        formatted(.dateTime.year().month().day())
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter.string(from: self)
+    }
+
+    var expenseTimeText: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: self)
+    }
+
+    var expenseDateTimeText: String {
+        "\(expenseDateText) \(expenseTimeText)"
+    }
+
+    var expenseMonthText: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月"
+        return formatter.string(from: self)
+    }
+
+    var expenseMonthKey: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM"
+        return formatter.string(from: self)
     }
 
     var expenseFileDateText: String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyyMMdd_HHmm"
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
         return formatter.string(from: self)
     }
 }
@@ -140,5 +402,9 @@ extension Date {
 extension Double {
     var currencyText: String {
         formatted(.currency(code: "CNY"))
+    }
+
+    var amountText: String {
+        String(format: "%.2f", self)
     }
 }

@@ -1,119 +1,128 @@
+import PDFKit
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var store = ExpenseStore()
     @State private var filter: ExpenseFilter = .unreimbursed
+    @State private var monthKey: String = "all"
+    @State private var sortOrder: ExpenseSort = .dateDescending
     @State private var searchText = ""
     @State private var showingEditor = false
     @State private var editingExpense: Expense?
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
+    @State private var recentlyDeleted: Expense?
+    @State private var pendingDeletionTasks: [UUID: Task<Void, Never>] = [:]
+
+    private var monthOptions: [(key: String, title: String)] {
+        let keys = Array(Set(store.expenses.map { $0.date.expenseMonthKey })).sorted(by: >)
+        return [("all", "全部月份")] + keys.map { key in
+            let title = store.expenses.first { $0.date.expenseMonthKey == key }?.date.expenseMonthText ?? key
+            return (key, title)
+        }
+    }
 
     private var filteredExpenses: [Expense] {
-        store.expenses
+        let filtered = store.expenses
             .filter { expense in
                 switch filter {
-                case .all:
-                    return true
-                case .unreimbursed:
-                    return !expense.isReimbursed
-                case .reimbursed:
-                    return expense.isReimbursed
+                case .all: return true
+                case .unreimbursed: return !expense.isReimbursed
+                case .reimbursed: return expense.isReimbursed
                 }
             }
+            .filter { monthKey == "all" || $0.date.expenseMonthKey == monthKey }
             .filter { expense in
                 guard !searchText.isEmpty else { return true }
                 return expense.title.localizedCaseInsensitiveContains(searchText)
                     || expense.category.localizedCaseInsensitiveContains(searchText)
                     || expense.note.localizedCaseInsensitiveContains(searchText)
+                    || expense.amount.amountText.contains(searchText)
             }
-            .sorted { $0.date > $1.date }
+        switch sortOrder {
+        case .dateDescending: return filtered.sorted { $0.date > $1.date }
+        case .dateAscending: return filtered.sorted { $0.date < $1.date }
+        case .amountDescending: return filtered.sorted { $0.amount > $1.amount }
+        case .amountAscending: return filtered.sorted { $0.amount < $1.amount }
+        }
     }
 
     private var filteredTotal: Double {
         filteredExpenses.reduce(0) { $0 + $1.amount }
     }
 
+    private var categoryTotals: [(category: String, total: Double, count: Int)] {
+        Dictionary(grouping: filteredExpenses, by: \.category)
+            .map { category, items in
+                (category, items.reduce(0) { $0 + $1.amount }, items.count)
+            }
+            .sorted { $0.total > $1.total }
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                summaryCard
-                Picker("筛选", selection: $filter) {
-                    ForEach(ExpenseFilter.allCases) { item in
-                        Text(item.title).tag(item)
+            ZStack(alignment: .bottomTrailing) {
+                AppBackground()
+
+                VStack(spacing: 14) {
+                    summaryCard
+                    filterBar
+
+                    if filteredExpenses.isEmpty {
+                        emptyState
+                    } else {
+                        expenseList
                     }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
+                .padding(.top, 8)
 
-                if filteredExpenses.isEmpty {
-                    ContentUnavailableView(
-                        "暂无记录",
-                        systemImage: "doc.text.magnifyingglass",
-                        description: Text("点右上角加号，添加付款截图或发票并填写金额。")
-                    )
-                    .frame(maxHeight: .infinity)
-                } else {
-                    List {
-                        ForEach(filteredExpenses) { expense in
-                            Button {
-                                editingExpense = expense
-                            } label: {
-                                ExpenseRow(expense: expense, store: store)
-                            }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    store.delete(expense)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                                Button {
-                                    store.toggleReimbursed(expense)
-                                } label: {
-                                    Label(
-                                        expense.isReimbursed ? "未报销" : "已报销",
-                                        systemImage: expense.isReimbursed ? "arrow.uturn.backward" : "checkmark.circle"
-                                    )
-                                }
-                                .tint(.green)
-                            }
-                        }
-                    }
-                    .listStyle(.insetGrouped)
+                addButton
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 18)
+
+                if let recentlyDeleted {
+                    undoBanner(for: recentlyDeleted)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 92)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .navigationTitle("报销记账")
-            .searchable(text: $searchText, prompt: "搜索事项、类别或备注")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, prompt: "搜索事项、类别、备注或金额")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
-                        Button {
-                            exportPDF()
-                        } label: {
-                            Label("导出 PDF 表格和附件", systemImage: "doc.richtext")
+                        Button { exportPDF() } label: {
+                            Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
                         }
-                        Button {
-                            exportCSV()
-                        } label: {
+                        .disabled(filteredExpenses.isEmpty)
+                        Button { exportCSV() } label: {
                             Label("导出 CSV 表格", systemImage: "tablecells")
                         }
-                        Button {
-                            printPDF()
-                        } label: {
+                        .disabled(filteredExpenses.isEmpty)
+                        Button { printPDF() } label: {
                             Label("打印 PDF", systemImage: "printer")
+                        }
+                        .disabled(filteredExpenses.isEmpty)
+                        Divider()
+                        Picker("排序", selection: $sortOrder) {
+                            ForEach(ExpenseSort.allCases) { item in
+                                Text(item.title).tag(item)
+                            }
                         }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
                     }
-                    .disabled(filteredExpenses.isEmpty)
+                    .disabled(store.expenses.isEmpty)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingEditor = true
-                    } label: {
+                    Button { showingEditor = true } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
                     }
@@ -138,31 +147,253 @@ struct ContentView: View {
                 Text(alertMessage ?? "")
             }
         }
+        .tint(.teal)
     }
 
+    // MARK: - Header
+
     private var summaryCard: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(filter.summaryTitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text(filteredTotal.currencyText)
-                    .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(filter.summaryTitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                    Text(filteredTotal.currencyText)
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                Spacer()
+                Image(systemName: "receipt.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(11)
+                    .background(.white.opacity(0.16), in: Circle())
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 4) {
-                Text("记录")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text("\(filteredExpenses.count) 条")
-                    .font(.headline)
+
+            HStack(spacing: 10) {
+                summaryPill(title: "待报销", value: store.unreimbursedAmount.currencyText)
+                summaryPill(title: "已报销", value: store.reimbursedAmount.currencyText)
+                summaryPill(title: "当前记录", value: "\(filteredExpenses.count) 条")
+            }
+
+            if !categoryTotals.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(categoryTotals, id: \.category) { item in
+                            HStack(spacing: 5) {
+                                Image(systemName: Expense.categorySymbol(item.category))
+                                    .font(.caption2)
+                                Text("\(item.category) \(item.total.currencyText)")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.15), in: Capsule())
+                        }
+                    }
+                }
             }
         }
-        .padding()
-        .background(Color.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal)
-        .padding(.top, 8)
+        .padding(18)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.02, green: 0.36, blue: 0.38), Color(red: 0.05, green: 0.62, blue: 0.55)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .shadow(color: .teal.opacity(0.25), radius: 16, y: 8)
+        .padding(.horizontal, 16)
     }
+
+    private func summaryPill(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.75))
+            Text(value)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 10) {
+            Picker("筛选", selection: $filter) {
+                ForEach(ExpenseFilter.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Menu {
+                Picker("月份", selection: $monthKey) {
+                    ForEach(monthOptions, id: \.key) { option in
+                        Text(option.title).tag(option.key)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar")
+                    Text(monthOptions.first { $0.key == monthKey }?.title ?? "月份")
+                        .lineLimit(1)
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 44))
+                .foregroundStyle(.teal.opacity(0.75))
+                .padding(22)
+                .background(Color.teal.opacity(0.10), in: Circle())
+            Text(store.expenses.isEmpty ? "还没有报销记录" : "这个筛选下暂无记录")
+                .font(.headline)
+            Text("点右下角加号，导入付款截图或发票，填写金额和备注即可。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 36)
+            Button {
+                showingEditor = true
+            } label: {
+                Label("添加第一条", systemImage: "plus")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 60)
+    }
+
+    private var expenseList: some View {
+        List {
+            ForEach(filteredExpenses) { expense in
+                Button {
+                    editingExpense = expense
+                } label: {
+                    ExpenseRow(expense: expense, store: store)
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        deleteWithUndo(expense)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    Button {
+                        store.toggleReimbursed(expense)
+                        Haptics.success()
+                    } label: {
+                        Label(
+                            expense.isReimbursed ? "未报销" : "已报销",
+                            systemImage: expense.isReimbursed ? "arrow.uturn.backward" : "checkmark.circle"
+                        )
+                    }
+                    .tint(.green)
+                }
+                .contextMenu {
+                    Button {
+                        store.toggleReimbursed(expense)
+                    } label: {
+                        Label(expense.isReimbursed ? "标为未报销" : "标为已报销", systemImage: "checkmark.circle")
+                    }
+                    Button(role: .destructive) {
+                        deleteWithUndo(expense)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, 96, for: .scrollContent)
+    }
+
+    private var addButton: some View {
+        Button {
+            showingEditor = true
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "plus")
+                    .font(.headline.weight(.bold))
+                Text("记一笔")
+                    .font(.headline)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 15)
+            .background(Color.teal, in: Capsule())
+            .shadow(color: .teal.opacity(0.35), radius: 14, y: 7)
+        }
+        .accessibilityLabel("添加报销记录")
+    }
+
+    private func undoBanner(for expense: Expense) -> some View {
+        HStack(spacing: 12) {
+            Text("已删除「\(expense.title)」")
+                .font(.subheadline)
+                .lineLimit(1)
+            Spacer()
+            Button("撤销") {
+                pendingDeletionTasks[expense.id]?.cancel()
+                pendingDeletionTasks[expense.id] = nil
+                store.restore(expense)
+                withAnimation { recentlyDeleted = nil }
+            }
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(.teal)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+    }
+
+    private func deleteWithUndo(_ expense: Expense) {
+        withAnimation { recentlyDeleted = expense }
+        // Remove from list without deleting files yet, so undo can restore.
+        store.removeRecord(expense)
+        pendingDeletionTasks[expense.id]?.cancel()
+        pendingDeletionTasks[expense.id] = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                store.deleteAttachmentFiles(for: expense)
+                pendingDeletionTasks[expense.id] = nil
+                if recentlyDeleted?.id == expense.id {
+                    withAnimation { recentlyDeleted = nil }
+                }
+            }
+        }
+    }
+
+    // MARK: - Export actions
 
     private func exportPDF() {
         do {
@@ -192,6 +423,17 @@ struct ContentView: View {
     }
 }
 
+private struct AppBackground: View {
+    var body: some View {
+        LinearGradient(
+            colors: [Color(.systemGroupedBackground), Color.teal.opacity(0.07)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .ignoresSafeArea()
+    }
+}
+
 private enum ExpenseFilter: String, CaseIterable, Identifiable {
     case all
     case unreimbursed
@@ -216,6 +458,24 @@ private enum ExpenseFilter: String, CaseIterable, Identifiable {
     }
 }
 
+private enum ExpenseSort: String, CaseIterable, Identifiable {
+    case dateDescending
+    case dateAscending
+    case amountDescending
+    case amountAscending
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dateDescending: return "日期从新到旧"
+        case .dateAscending: return "日期从旧到新"
+        case .amountDescending: return "金额从高到低"
+        case .amountAscending: return "金额从低到高"
+        }
+    }
+}
+
 private struct ExportFile: Identifiable {
     let id = UUID()
     let url: URL
@@ -226,58 +486,93 @@ private struct ExpenseRow: View {
     @ObservedObject var store: ExpenseStore
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 13) {
             thumbnail
-            VStack(alignment: .leading, spacing: 4) {
-                Text(expense.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text("\(expense.date.expenseDateText) · \(expense.category) · \(expense.attachments.count) 个附件")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(expense.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    statusPill
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: Expense.categorySymbol(expense.category))
+                        .font(.caption2)
+                    Text("\(expense.category) · \(expense.date.expenseDateTimeText)")
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
+
                 if !expense.note.isEmpty {
                     Text(expense.note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                }
+
+                if !expense.attachments.isEmpty {
+                    Label("\(expense.attachments.count) 个附件", systemImage: "paperclip")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
                 }
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 5) {
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 4) {
                 Text(expense.amount.currencyText)
-                    .font(.headline)
-                Text(expense.isReimbursed ? "已报销" : "未报销")
-                    .font(.caption2.bold())
-                    .foregroundStyle(expense.isReimbursed ? .green : .orange)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background((expense.isReimbursed ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                    .font(.headline.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
         }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 10, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var statusPill: some View {
+        Text(expense.isReimbursed ? "已报销" : "未报销")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(expense.isReimbursed ? .green : .orange)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background((expense.isReimbursed ? Color.green : Color.orange).opacity(0.14), in: Capsule())
     }
 
     @ViewBuilder
     private var thumbnail: some View {
         if let attachment = expense.attachments.first(where: { $0.kind == .image }),
-           let image = store.image(for: attachment) {
+           let image = store.thumbnail(for: attachment, maxPixelSize: 240) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 52, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .frame(width: 66, height: 66)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.black.opacity(0.06), lineWidth: 1)
+                )
         } else {
             ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.teal.opacity(0.14))
-                Image(systemName: expense.attachments.isEmpty ? "receipt" : "doc.richtext")
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.teal.opacity(0.12))
+                Image(systemName: expense.attachments.isEmpty ? Expense.categorySymbol(expense.category) : "doc.richtext")
+                    .font(.title3)
                     .foregroundStyle(.teal)
             }
-            .frame(width: 52, height: 52)
+            .frame(width: 66, height: 66)
         }
     }
 }
+
+// MARK: - Editor
 
 private struct PendingAttachment: Identifiable {
     let id = UUID()
@@ -309,12 +604,16 @@ private struct ExpenseEditorView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var showingFileImporter = false
     @State private var alertMessage: String?
+    @State private var recognizedAmounts: [AmountCandidate] = []
+    @State private var isRecognizing = false
+    @State private var previewAttachment: PendingAttachment?
+    @State private var isSaving = false
 
     init(store: ExpenseStore, expense: Expense?) {
         self.store = store
         self.expense = expense
         _title = State(initialValue: expense?.title ?? "")
-        _amountText = State(initialValue: expense.map { String(format: "%.2f", $0.amount) } ?? "")
+        _amountText = State(initialValue: expense.map { $0.amount.amountText } ?? "")
         _date = State(initialValue: expense?.date ?? Date())
         _category = State(initialValue: expense?.category ?? "餐饮")
         _note = State(initialValue: expense?.note ?? "")
@@ -327,48 +626,75 @@ private struct ExpenseEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("金额和事项") {
-                    HStack {
-                        Text("¥")
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("金额")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("金额", text: $amountText)
-                            .keyboardType(.decimalPad)
-                            .font(.title3.bold())
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("¥")
+                                .font(.title2.weight(.bold))
+                                .foregroundStyle(.teal)
+                            TextField("0.00", text: $amountText)
+                                .keyboardType(.decimalPad)
+                                .font(.system(size: 34, weight: .bold, design: .rounded))
+                        }
+                        if isRecognizing {
+                            HStack(spacing: 7) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在识别截图金额…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if !recognizedAmounts.isEmpty {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("识别到可能的金额，点选填入")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(recognizedAmounts) { candidate in
+                                            Button(candidate.amount.currencyText) {
+                                                amountText = candidate.amount.amountText
+                                                Haptics.success()
+                                            }
+                                            .font(.subheadline.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(Color.teal.opacity(0.12), in: Capsule())
+                                            .foregroundStyle(.teal)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    .padding(.vertical, 4)
+                }
+
+                Section("事项") {
                     TextField("事项，例如：打车、午餐、酒店", text: $title)
                     Picker("类别", selection: $category) {
                         ForEach(Expense.categories, id: \.self) { item in
-                            Text(item).tag(item)
+                            Label(item, systemImage: Expense.categorySymbol(item)).tag(item)
                         }
                     }
-                    DatePicker("日期", selection: $date, displayedComponents: .date)
+                    DatePicker("日期和时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
                     Toggle("已报销", isOn: $isReimbursed)
                 }
 
                 Section("付款截图 / 发票附件") {
                     if attachments.isEmpty {
-                        Text("还没有附件")
+                        Text("还没有附件，导入后会自动尝试识别金额")
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(attachments) { attachment in
-                            HStack(spacing: 12) {
-                                attachmentThumbnail(attachment)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(attachment.originalName)
-                                        .lineLimit(1)
-                                    Text(attachment.kind == .pdf ? "PDF 发票" : "图片附件")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    attachments.removeAll { $0.id == attachment.id }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 12)], spacing: 12) {
+                            ForEach(attachments) { attachment in
+                                attachmentCell(attachment)
                             }
                         }
+                        .padding(.vertical, 4)
                     }
 
                     PhotosPicker(selection: $selectedPhotos, maxSelectionCount: 10, matching: .images) {
@@ -383,9 +709,20 @@ private struct ExpenseEditorView: View {
 
                 Section("备注") {
                     TextEditor(text: $note)
-                        .frame(minHeight: 80)
+                        .frame(minHeight: 92)
+                        .overlay(alignment: .topLeading) {
+                            if note.isEmpty {
+                                Text("例如：客户拜访打车、项目餐费、发票号…")
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8)
+                                    .padding(.leading, 5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AppBackground())
             .navigationTitle(expense == nil ? "添加报销" : "编辑报销")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -395,12 +732,11 @@ private struct ExpenseEditorView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .bold()
+                        .disabled(isSaving)
                 }
             }
             .onChange(of: selectedPhotos) { _, newItems in
-                Task {
-                    await loadPhotos(newItems)
-                }
+                Task { await loadPhotos(newItems) }
             }
             .fileImporter(
                 isPresented: $showingFileImporter,
@@ -408,6 +744,9 @@ private struct ExpenseEditorView: View {
                 allowsMultipleSelection: true
             ) { result in
                 loadFiles(result)
+            }
+            .sheet(item: $previewAttachment) { attachment in
+                AttachmentPreviewView(attachment: attachment, store: store)
             }
             .alert("提示", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -418,30 +757,63 @@ private struct ExpenseEditorView: View {
                 Text(alertMessage ?? "")
             }
         }
+        .tint(.teal)
+    }
+
+    private func attachmentCell(_ attachment: PendingAttachment) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                previewAttachment = attachment
+            } label: {
+                VStack(spacing: 6) {
+                    attachmentThumbnail(attachment)
+                    Text(attachment.kind == .pdf ? "PDF 发票" : "图片")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button(role: .destructive) {
+                attachments.removeAll { $0.id == attachment.id }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white, .red)
+                    .shadow(radius: 3)
+            }
+            .buttonStyle(.plain)
+            .offset(x: 6, y: -6)
+            .accessibilityLabel("删除附件")
+        }
     }
 
     @ViewBuilder
     private func attachmentThumbnail(_ attachment: PendingAttachment) -> some View {
-        if let image = attachment.image ?? attachment.existing.flatMap({ store.image(for: $0) }) {
+        if let image = attachment.image ?? attachment.existing.flatMap({ store.thumbnail(for: $0, maxPixelSize: 360) }) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .frame(width: 92, height: 92)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         } else {
             ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.red.opacity(0.12))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.red.opacity(0.10))
                 Image(systemName: "doc.richtext")
+                    .font(.title2)
                     .foregroundStyle(.red)
             }
-            .frame(width: 48, height: 48)
+            .frame(width: 92, height: 92)
         }
     }
 
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
+        var imageDatas: [Data] = []
         for item in items {
             if let data = try? await item.loadTransferable(type: Data.self) {
+                imageDatas.append(data)
                 await MainActor.run {
                     attachments.append(PendingAttachment(
                         existing: nil,
@@ -452,14 +824,16 @@ private struct ExpenseEditorView: View {
                 }
             }
         }
-        await MainActor.run {
-            selectedPhotos = []
+        await MainActor.run { selectedPhotos = [] }
+        if !imageDatas.isEmpty {
+            await recognizeAmounts(from: imageDatas)
         }
     }
 
     private func loadFiles(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
+            var imageDatas: [Data] = []
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer {
@@ -469,6 +843,9 @@ private struct ExpenseEditorView: View {
                 }
                 guard let data = try? Data(contentsOf: url) else { continue }
                 let kind: AttachmentKind = url.pathExtension.lowercased() == "pdf" ? .pdf : .image
+                if kind == .image {
+                    imageDatas.append(data)
+                }
                 attachments.append(PendingAttachment(
                     existing: nil,
                     data: data,
@@ -476,20 +853,63 @@ private struct ExpenseEditorView: View {
                     kind: kind
                 ))
             }
+            if !imageDatas.isEmpty {
+                Task { await recognizeAmounts(from: imageDatas) }
+            }
         case .failure(let error):
             alertMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 
+    private func recognizeAmounts(from datas: [Data]) async {
+        await MainActor.run { isRecognizing = true }
+        var merged: [AmountCandidate] = []
+        for data in datas {
+            let candidates = await AmountRecognizer.recognizeAmounts(in: data)
+            for candidate in candidates where !merged.contains(where: { $0.amount == candidate.amount }) {
+                merged.append(candidate)
+            }
+            if merged.contains(where: { $0.isHighConfidence }) {
+                break
+            }
+        }
+        merged.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.amount > $1.amount
+        }
+        await MainActor.run {
+            isRecognizing = false
+            recognizedAmounts = Array(merged.prefix(5))
+            if amountText.trimmingCharacters(in: .whitespaces).isEmpty,
+               let first = merged.first, first.isHighConfidence {
+                amountText = first.amount.amountText
+            }
+        }
+    }
+
     private func save() {
-        let normalizedAmount = amountText
-            .replacingOccurrences(of: ",", with: ".")
+        var normalizedAmount = amountText
+            .replacingOccurrences(of: "¥", with: "")
+            .replacingOccurrences(of: "￥", with: "")
+            .replacingOccurrences(of: "元", with: "")
+            .replacingOccurrences(of: " ", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalizedAmount.contains(","), normalizedAmount.contains(".") {
+            // 1,234.56 -> remove thousand separators.
+            normalizedAmount = normalizedAmount.replacingOccurrences(of: ",", with: "")
+        } else {
+            // 88,50 -> decimal comma.
+            normalizedAmount = normalizedAmount.replacingOccurrences(of: ",", with: ".")
+        }
         guard let amount = Double(normalizedAmount), amount > 0 else {
             alertMessage = "请填写正确的金额。"
+            Haptics.warning()
             return
         }
 
+        isSaving = true
+        defer { isSaving = false }
+        var newlySavedAttachments: [ExpenseAttachment] = []
         do {
             var savedAttachments: [ExpenseAttachment] = []
             for attachment in attachments {
@@ -502,6 +922,7 @@ private struct ExpenseEditorView: View {
                         kind: attachment.kind
                     )
                     savedAttachments.append(saved)
+                    newlySavedAttachments.append(saved)
                 }
             }
 
@@ -509,7 +930,7 @@ private struct ExpenseEditorView: View {
             let savedExpense = Expense(
                 id: expense?.id ?? UUID(),
                 title: trimmedTitle.isEmpty ? category : trimmedTitle,
-                amount: amount,
+                amount: (amount * 100).rounded() / 100,
                 date: date,
                 category: category,
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -523,10 +944,115 @@ private struct ExpenseEditorView: View {
             } else {
                 store.update(savedExpense)
             }
+            Haptics.success()
             dismiss()
         } catch {
+            // Roll back files written during this failed save.
+            for attachment in newlySavedAttachments {
+                store.deleteAttachmentFiles(for: Expense(
+                    title: "", amount: 0, date: Date(), category: "", note: "",
+                    attachments: [attachment], isReimbursed: false
+                ))
+            }
             alertMessage = "保存失败：\(error.localizedDescription)"
+            Haptics.warning()
         }
+    }
+}
+
+// MARK: - Attachment preview
+
+private struct AttachmentPreviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    let attachment: PendingAttachment
+    @ObservedObject var store: ExpenseStore
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if attachment.kind == .pdf {
+                    if let existing = attachment.existing {
+                        PDFPreviewView(url: store.attachmentURL(for: existing))
+                    } else if let data = attachment.data {
+                        PDFPreviewView(data: data)
+                    }
+                } else if let image = attachment.image ?? attachment.existing.flatMap({ store.image(for: $0) }) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(scale)
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    scale = min(5, max(1, lastScale * value.magnification))
+                                }
+                                .onEnded { _ in
+                                    lastScale = scale
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation {
+                                scale = scale > 1 ? 1 : 2.5
+                                lastScale = scale
+                            }
+                        }
+                } else {
+                    Text("无法预览这个附件")
+                        .foregroundStyle(.white)
+                }
+            }
+            .navigationTitle(attachment.originalName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .toolbarColorScheme(.dark, for: .navigationBar)
+        }
+    }
+}
+
+private struct PDFPreviewView: UIViewRepresentable {
+    var url: URL?
+    var data: Data?
+
+    init(url: URL) {
+        self.url = url
+        self.data = nil
+    }
+
+    init(data: Data) {
+        self.url = nil
+        self.data = data
+    }
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        if let url {
+            view.document = PDFDocument(url: url)
+        } else if let data {
+            view.document = PDFDocument(data: data)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {}
+}
+
+private enum Haptics {
+    static func success() {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    static func warning() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
 }
 
