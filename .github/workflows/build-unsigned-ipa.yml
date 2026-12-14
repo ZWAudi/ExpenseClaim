@@ -1,0 +1,23 @@
+name: Build unsigned IPA
+on: [workflow_dispatch, push]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 Tools/generate_icon.py
+      - run: xcodebuild -project ExpenseClaim.xcodeproj -scheme ExpenseClaim -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -qry ExpenseClaim-unsigned.ipa Payload
+          ls -lh ExpenseClaim-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExpenseClaim-unsigned-ipa
+          path: ExpenseClaim-unsigned.ipa
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create build-${{ github.run_number }} ExpenseClaim-unsigned.ipa --title "ExpenseClaim unsigned IPA ${{ github.run_number }}" --notes "Unsigned IPA for on-device signing."
