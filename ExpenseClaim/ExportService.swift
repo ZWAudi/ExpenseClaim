@@ -53,12 +53,12 @@ enum ExportService {
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: format)
 
-        let teal = UIColor(red: 0.02, green: 0.45, blue: 0.45, alpha: 1)
-        let mint = UIColor(red: 0.10, green: 0.68, blue: 0.58, alpha: 1)
-        let ink = UIColor(red: 0.08, green: 0.12, blue: 0.14, alpha: 1)
-        let secondary = UIColor(red: 0.38, green: 0.44, blue: 0.47, alpha: 1)
-        let cardBorder = UIColor(red: 0.88, green: 0.92, blue: 0.93, alpha: 1)
-        let lightFill = UIColor(red: 0.965, green: 0.98, blue: 0.98, alpha: 1)
+        let teal = UIColor(white: 0.12, alpha: 1)
+        let mint = UIColor(white: 0.38, alpha: 1)
+        let ink = UIColor(white: 0.05, alpha: 1)
+        let secondary = UIColor(white: 0.35, alpha: 1)
+        let cardBorder = UIColor(white: 0.72, alpha: 1)
+        let lightFill = UIColor(white: 0.97, alpha: 1)
 
         let total = sorted.reduce(0) { $0 + $1.amount }
         let unreimbursed = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
@@ -164,7 +164,7 @@ enum ExportService {
                     image.draw(in: drawRect)
                     context.cgContext.restoreGState()
                 } else {
-                    UIColor(red: 0.90, green: 0.96, blue: 0.95, alpha: 1).setFill()
+                    UIColor(white: 0.93, alpha: 1).setFill()
                     path.fill()
                     let symbol = expense.attachments.isEmpty ? "无附件" : "PDF\n发票"
                     drawText(
@@ -302,18 +302,18 @@ enum ExportService {
                 pillX += drawPill(
                     text: expense.category,
                     x: pillX, y: y + 39,
-                    fill: UIColor(red: 0.90, green: 0.96, blue: 0.95, alpha: 1),
+                    fill: UIColor(white: 0.93, alpha: 1),
                     color: teal
                 ) + 7
                 _ = drawPill(
                     text: expense.isReimbursed ? "已报销" : "未报销",
                     x: pillX, y: y + 39,
                     fill: expense.isReimbursed
-                        ? UIColor(red: 0.90, green: 0.97, blue: 0.91, alpha: 1)
-                        : UIColor(red: 1.0, green: 0.94, blue: 0.86, alpha: 1),
+                        ? UIColor(white: 0.90, alpha: 1)
+                        : UIColor(white: 0.96, alpha: 1),
                     color: expense.isReimbursed
-                        ? UIColor(red: 0.08, green: 0.55, blue: 0.25, alpha: 1)
-                        : UIColor(red: 0.82, green: 0.48, blue: 0.05, alpha: 1)
+                        ? UIColor(white: 0.15, alpha: 1)
+                        : UIColor(white: 0.30, alpha: 1)
                 )
 
                 // Date / time / attachments
@@ -641,18 +641,18 @@ enum ExportService {
 
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
-            kCGPDFContextTitle as String: "报销明细表（一页版）",
+            kCGPDFContextTitle as String: "报销明细表",
             kCGPDFContextCreator as String: "报销记账"
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: format)
 
-        let teal = UIColor(red: 0.02, green: 0.45, blue: 0.45, alpha: 1)
-        let mint = UIColor(red: 0.10, green: 0.68, blue: 0.58, alpha: 1)
-        let ink = UIColor(red: 0.08, green: 0.12, blue: 0.14, alpha: 1)
-        let secondary = UIColor(red: 0.38, green: 0.44, blue: 0.47, alpha: 1)
-        let cardBorder = UIColor(red: 0.88, green: 0.92, blue: 0.93, alpha: 1)
-        let doneGreen = UIColor(red: 0.08, green: 0.55, blue: 0.25, alpha: 1)
-        let pendingOrange = UIColor(red: 0.82, green: 0.48, blue: 0.05, alpha: 1)
+        let teal = UIColor(white: 0.12, alpha: 1)
+        let mint = UIColor(white: 0.38, alpha: 1)
+        let ink = UIColor(white: 0.05, alpha: 1)
+        let secondary = UIColor(white: 0.35, alpha: 1)
+        let cardBorder = UIColor(white: 0.72, alpha: 1)
+        let doneGreen = UIColor(white: 0.15, alpha: 1)
+        let pendingOrange = UIColor(white: 0.30, alpha: 1)
 
         let total: Double = sorted.reduce(0) { $0 + $1.amount }
         let unreimbursed: Double = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
@@ -736,7 +736,7 @@ enum ExportService {
                     image.draw(in: drawRect)
                     context.cgContext.restoreGState()
                 } else {
-                    UIColor(red: 0.90, green: 0.96, blue: 0.95, alpha: 1).setFill()
+                    UIColor(white: 0.93, alpha: 1).setFill()
                     path.fill()
                     let isPDF: Bool = !expense.attachments.isEmpty
                     let label: String
@@ -910,7 +910,7 @@ enum ExportService {
             }
             context.cgContext.restoreGState()
 
-            drawText("报销明细表（一页版）",
+            drawText("报销明细表",
                      in: CGRect(x: margin + 16, y: margin + 9, width: 300, height: 26),
                      font: UIFont.boldSystemFont(ofSize: 19), color: .white)
             drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条记录",
@@ -928,7 +928,7 @@ enum ExportService {
                 drawText("暂无记录",
                          in: CGRect(x: margin, y: gridTop + gridHeight / 2 - 16, width: contentWidth, height: 24),
                          font: UIFont.boldSystemFont(ofSize: 16), color: secondary, alignment: .center)
-                drawText("添加报销记录后，再导出一页版",
+                drawText("添加报销记录后再导出",
                          in: CGRect(x: margin, y: gridTop + gridHeight / 2 + 14, width: contentWidth, height: 16),
                          font: UIFont.systemFont(ofSize: 10.5), color: secondary, alignment: .center)
             } else {
@@ -982,7 +982,7 @@ enum ExportService {
         }
 
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("报销明细_一页版_\(Date().expenseFileDateText).pdf")
+            .appendingPathComponent("报销明细_\(Date().expenseFileDateText).pdf")
         try data.write(to: url, options: .atomic)
         return url
     }

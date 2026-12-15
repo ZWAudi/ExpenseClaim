@@ -159,7 +159,7 @@ struct ContentView: View {
             }
             .disabled(filteredExpenses.isEmpty)
             Button { exportOnePagePDF() } label: {
-                Label("导出一页 PDF（自动排版，省纸）", systemImage: "doc.plaintext")
+                Label("导出 PDF（单页排版，省纸）", systemImage: "doc.plaintext")
             }
             .disabled(filteredExpenses.isEmpty)
             Button { exportCSV() } label: {
@@ -171,7 +171,7 @@ struct ContentView: View {
             }
             .disabled(filteredExpenses.isEmpty)
             Button { printOnePagePDF() } label: {
-                Label("打印一页版", systemImage: "printer.fill")
+                Label("打印（单页排版）", systemImage: "printer.fill")
             }
             .disabled(filteredExpenses.isEmpty)
         }
@@ -463,7 +463,7 @@ struct ContentView: View {
             let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
             exportFile = ExportFile(url: url)
         } catch {
-            alertMessage = "导出一页 PDF 失败：\(error.localizedDescription)"
+            alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
         }
     }
 
@@ -514,7 +514,7 @@ struct ContentView: View {
             let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
             ExportService.printPDF(at: url)
         } catch {
-            alertMessage = "生成一页打印文件失败：\(error.localizedDescription)"
+            alertMessage = "生成打印文件失败：\(error.localizedDescription)"
         }
     }
 
