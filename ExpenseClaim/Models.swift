@@ -432,7 +432,7 @@ extension ExpenseStore {
                 seen.insert(attachment.fileName)
                 let url = attachmentURL(for: attachment)
                 if let data = try? Data(contentsOf: url) {
-                    files.append(.init(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
+                    files.append(ExpenseBackup.AttachmentFile(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
                 }
             }
         }
@@ -480,6 +480,6 @@ extension ExpenseStore {
         if added > 0 {
             save()
         }
-        return (added, skipped)
+        return (added: added, skipped: skipped)
     }
 }

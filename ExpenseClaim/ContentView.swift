@@ -97,50 +97,7 @@ struct ContentView: View {
             .searchable(text: $searchText, prompt: "搜索事项、类别、备注或金额")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                      Group {
-                        Button { exportPDF() } label: {
-                            Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
-                        }
-                        .disabled(filteredExpenses.isEmpty)
-                        Button { exportOnePagePDF() } label: {
-                            Label("导出一页 PDF（自动排版，省纸）", systemImage: "doc.plaintext")
-                        }
-                        .disabled(filteredExpenses.isEmpty)
-                        Button { exportCSV() } label: {
-                            Label("导出 CSV 表格", systemImage: "tablecells")
-                        }
-                        .disabled(filteredExpenses.isEmpty)
-                        Button { printPDF() } label: {
-                            Label("打印 PDF 明细", systemImage: "printer")
-                        }
-                        .disabled(filteredExpenses.isEmpty)
-                        Button { printOnePagePDF() } label: {
-                            Label("打印一页版", systemImage: "printer.fill")
-                        }
-                        .disabled(filteredExpenses.isEmpty)
-                      }
-                      Group {
-                        Divider()
-                        Button { exportBackup() } label: {
-                            Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
-                        }
-                        .disabled(store.expenses.isEmpty)
-                        Button { showingBackupImporter = true } label: {
-                            Label("从备份恢复", systemImage: "externaldrive.badge.checkmark")
-                        }
-                        Divider()
-                        Picker("排序", selection: $sortOrder) {
-                            ForEach(ExpenseSort.allCases) { item in
-                                Text(item.title).tag(item)
-                            }
-                        }
-                      }
-                    } label: {
-                        Label("导出", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .disabled(store.expenses.isEmpty)
+                    exportMenu
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingEditor = true } label: {
@@ -166,16 +123,85 @@ struct ContentView: View {
             ) { result in
                 importBackup(result)
             }
-            .alert("提示", isPresented: Binding(
-                get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil } }
-            )) {
+            .alert("提示", isPresented: alertBinding) {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
             }
         }
         .tint(.teal)
+    }
+
+    // The export menu lives in its own properties, split in two groups, so
+    // the compiler type-checks each piece separately instead of solving the
+    // whole `body` expression (menu + toolbar + sheets + fileImporter) at
+    // once. On a slow CI runner that single expression can exceed the
+    // type-checker's time budget ("unable to type-check this expression in
+    // reasonable time"), which fails the build with no other error.
+    // Note: the menu itself is never disabled as a whole, otherwise
+    // "从备份恢复" would be unreachable on a fresh install with no records;
+    // each item that needs data disables itself instead.
+    private var exportMenu: some View {
+        Menu {
+            exportMenuItems
+            backupMenuItems
+        } label: {
+            Label("导出", systemImage: "square.and.arrow.up")
+                .font(.subheadline.weight(.semibold))
+        }
+    }
+
+    @ViewBuilder
+    private var exportMenuItems: some View {
+        Group {
+            Button { exportPDF() } label: {
+                Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
+            }
+            .disabled(filteredExpenses.isEmpty)
+            Button { exportOnePagePDF() } label: {
+                Label("导出一页 PDF（自动排版，省纸）", systemImage: "doc.plaintext")
+            }
+            .disabled(filteredExpenses.isEmpty)
+            Button { exportCSV() } label: {
+                Label("导出 CSV 表格", systemImage: "tablecells")
+            }
+            .disabled(filteredExpenses.isEmpty)
+            Button { printPDF() } label: {
+                Label("打印 PDF 明细", systemImage: "printer")
+            }
+            .disabled(filteredExpenses.isEmpty)
+            Button { printOnePagePDF() } label: {
+                Label("打印一页版", systemImage: "printer.fill")
+            }
+            .disabled(filteredExpenses.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private var backupMenuItems: some View {
+        Group {
+            Divider()
+            Button { exportBackup() } label: {
+                Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
+            }
+            .disabled(store.expenses.isEmpty)
+            Button { showingBackupImporter = true } label: {
+                Label("从备份恢复", systemImage: "externaldrive.badge.checkmark")
+            }
+            Divider()
+            Picker("排序", selection: $sortOrder) {
+                ForEach(ExpenseSort.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+        }
+    }
+
+    private var alertBinding: Binding<Bool> {
+        Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )
     }
 
     // MARK: - Header
@@ -471,7 +497,7 @@ struct ContentView: View {
             }
             do {
                 let data = try Data(contentsOf: url)
-                let outcome = try store.restoreBackup(from: data)
+                let outcome: (added: Int, skipped: Int) = try store.restoreBackup(from: data)
                 alertMessage = "恢复完成：新增 \(outcome.added) 条，跳过已存在的 \(outcome.skipped) 条。"
                 Haptics.success()
             } catch {
