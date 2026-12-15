@@ -490,6 +490,250 @@ enum ExportService {
         return url
     }
 
+    // MARK: - One-page PDF (auto-fit, saves paper)
+
+    /// Lays every record out on exactly one A4 page. Column count, thumbnail
+    /// size and font size shrink automatically as the record count grows, so
+    /// the whole export always prints on a single sheet.
+    static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore) throws -> URL {
+        let sorted = expenses.sorted { $0.date < $1.date }
+        let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89) // A4
+        let margin: CGFloat = 28
+        let contentWidth = pageRect.width - margin * 2
+
+        let format = UIGraphicsPDFRendererFormat()
+        format.documentInfo = [
+            kCGPDFContextTitle as String: "报销明细表（一页版）",
+            kCGPDFContextCreator as String: "报销记账"
+        ]
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: format)
+
+        let teal = UIColor(red: 0.02, green: 0.45, blue: 0.45, alpha: 1)
+        let mint = UIColor(red: 0.10, green: 0.68, blue: 0.58, alpha: 1)
+        let ink = UIColor(red: 0.08, green: 0.12, blue: 0.14, alpha: 1)
+        let secondary = UIColor(red: 0.38, green: 0.44, blue: 0.47, alpha: 1)
+        let cardBorder = UIColor(red: 0.88, green: 0.92, blue: 0.93, alpha: 1)
+        let lightFill = UIColor(red: 0.965, green: 0.98, blue: 0.98, alpha: 1)
+
+        let total = sorted.reduce(0) { $0 + $1.amount }
+        let unreimbursed = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
+        let reimbursed = sorted.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount }
+
+        // Density tiers: more records -> more columns, smaller type.
+        let count = max(sorted.count, 1)
+        let columns: Int
+        switch count {
+        case ...4: columns = 1
+        case ...10: columns = 2
+        case ...21: columns = 3
+        case ...36: columns = 4
+        default: columns = 5
+        }
+        let rows = Int(ceil(Double(count) / Double(columns)))
+        let gap: CGFloat = columns >= 4 ? 6 : 8
+
+        let headerHeight: CGFloat = 58
+        let footerHeight: CGFloat = 46
+        let gridTop = margin + headerHeight + 10
+        let gridHeight = pageRect.height - margin - footerHeight - gridTop
+        let cellWidth = (contentWidth - gap * CGFloat(columns - 1)) / CGFloat(columns)
+        let cellHeight = (gridHeight - gap * CGFloat(max(rows - 1, 0))) / CGFloat(rows)
+
+        // Type scales with the cell so text always fits its card.
+        let titleSize = min(13, max(7.5, cellHeight * 0.085))
+        let amountSize = min(15, max(8.5, cellHeight * 0.10))
+        let metaSize = min(10, max(6.5, cellHeight * 0.065))
+        let showNote = cellHeight >= 92
+        let showMeta = cellHeight >= 64
+
+        let data = renderer.pdfData { context in
+            context.beginPage()
+            let cg = context.cgContext
+
+            func drawText(
+                _ text: String,
+                in rect: CGRect,
+                font: UIFont,
+                color: UIColor = ink,
+                alignment: NSTextAlignment = .left
+            ) {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = alignment
+                paragraph.lineBreakMode = .byTruncatingTail
+                paragraph.lineSpacing = 1
+                (text as NSString).draw(
+                    in: rect,
+                    withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+                )
+            }
+
+            // Header band
+            let headerRect = CGRect(x: margin, y: margin, width: contentWidth, height: headerHeight)
+            let headerPath = UIBezierPath(roundedRect: headerRect, cornerRadius: 12)
+            cg.saveGState()
+            headerPath.addClip()
+            let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: [teal.cgColor, mint.cgColor] as CFArray,
+                locations: [0, 1]
+            )!
+            cg.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: headerRect.minX, y: headerRect.minY),
+                end: CGPoint(x: headerRect.maxX, y: headerRect.maxY),
+                options: []
+            )
+            cg.restoreGState()
+
+            drawText(
+                "报销明细表 · 一页版",
+                in: CGRect(x: margin + 16, y: margin + 9, width: contentWidth * 0.55, height: 24),
+                font: .systemFont(ofSize: 18, weight: .bold),
+                color: .white
+            )
+            drawText(
+                "\(Date().expenseDateTimeText) 导出 · 共 \(sorted.count) 条",
+                in: CGRect(x: margin + 16, y: margin + 36, width: contentWidth * 0.55, height: 16),
+                font: .systemFont(ofSize: 10),
+                color: UIColor.white.withAlphaComponent(0.85)
+            )
+            drawText(
+                "合计 ¥\(total.amountText)",
+                in: CGRect(x: margin + contentWidth * 0.55, y: margin + 8, width: contentWidth * 0.45 - 16, height: 26),
+                font: .systemFont(ofSize: 19, weight: .bold),
+                color: .white,
+                alignment: .right
+            )
+            drawText(
+                "待报销 ¥\(unreimbursed.amountText) · 已报销 ¥\(reimbursed.amountText)",
+                in: CGRect(x: margin + contentWidth * 0.55, y: margin + 37, width: contentWidth * 0.45 - 16, height: 15),
+                font: .systemFont(ofSize: 10),
+                color: UIColor.white.withAlphaComponent(0.85),
+                alignment: .right
+            )
+
+            // Record cards
+            for (index, expense) in sorted.enumerated() {
+                let column = index % columns
+                let row = index / columns
+                let cell = CGRect(
+                    x: margin + CGFloat(column) * (cellWidth + gap),
+                    y: gridTop + CGFloat(row) * (cellHeight + gap),
+                    width: cellWidth,
+                    height: cellHeight
+                )
+                let cardPath = UIBezierPath(roundedRect: cell, cornerRadius: 9)
+                lightFill.setFill()
+                cardPath.fill()
+                cardBorder.setStroke()
+                cardPath.lineWidth = 0.8
+                cardPath.stroke()
+
+                let pad: CGFloat = columns >= 4 ? 6 : 8
+                // Thumbnail takes the top slice of the card; text sits below.
+                let textBlockHeight: CGFloat = showNote ? 62 : (showMeta ? 48 : 34)
+                let thumbHeight = max(cellHeight - textBlockHeight - pad * 2, 0)
+                let thumbRect = CGRect(
+                    x: cell.minX + pad,
+                    y: cell.minY + pad,
+                    width: cellWidth - pad * 2,
+                    height: thumbHeight
+                )
+                if thumbHeight > 18 {
+                    let thumbPath = UIBezierPath(roundedRect: thumbRect, cornerRadius: 6)
+                    UIColor.white.setFill()
+                    thumbPath.fill()
+                    cg.saveGState()
+                    thumbPath.addClip()
+                    if let attachment = expense.attachments.first(where: { $0.kind == .image }),
+                       let image = store.thumbnail(for: attachment, maxPixelSize: 480) {
+                        // Aspect-fill crop so screenshots fill the frame neatly.
+                        let scale = max(thumbRect.width / image.size.width, thumbRect.height / image.size.height)
+                        let drawSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                        image.draw(in: CGRect(
+                            x: thumbRect.midX - drawSize.width / 2,
+                            y: thumbRect.midY - drawSize.height / 2,
+                            width: drawSize.width,
+                            height: drawSize.height
+                        ))
+                    } else {
+                        let label = expense.attachments.isEmpty ? "无附件" : "PDF 发票"
+                        drawText(
+                            label,
+                            in: CGRect(x: thumbRect.minX, y: thumbRect.midY - 8, width: thumbRect.width, height: 16),
+                            font: .systemFont(ofSize: max(metaSize, 8)),
+                            color: secondary,
+                            alignment: .center
+                        )
+                    }
+                    cg.restoreGState()
+                }
+
+                var textY = cell.minY + pad + (thumbHeight > 18 ? thumbHeight + 5 : 0)
+                // Index + title on one line, amount right-aligned.
+                drawText(
+                    "\(index + 1). \(expense.title)",
+                    in: CGRect(x: cell.minX + pad, y: textY, width: cellWidth * 0.58, height: titleSize + 4),
+                    font: .systemFont(ofSize: titleSize, weight: .semibold)
+                )
+                drawText(
+                    "¥\(expense.amount.amountText)",
+                    in: CGRect(x: cell.minX + cellWidth * 0.58, y: textY - 1, width: cellWidth * 0.42 - pad, height: amountSize + 4),
+                    font: .systemFont(ofSize: amountSize, weight: .bold),
+                    color: teal,
+                    alignment: .right
+                )
+                textY += titleSize + 6
+                if showMeta {
+                    drawText(
+                        "\(expense.category) · \(expense.date.expenseDateTimeText) · \(expense.isReimbursed ? "已报销" : "未报销")",
+                        in: CGRect(x: cell.minX + pad, y: textY, width: cellWidth - pad * 2, height: metaSize + 3),
+                        font: .systemFont(ofSize: metaSize),
+                        color: secondary
+                    )
+                    textY += metaSize + 5
+                }
+                if showNote, !expense.note.isEmpty {
+                    drawText(
+                        expense.note,
+                        in: CGRect(x: cell.minX + pad, y: textY, width: cellWidth - pad * 2, height: (metaSize + 3) * 2),
+                        font: .systemFont(ofSize: metaSize),
+                        color: secondary
+                    )
+                }
+            }
+
+            // Footer: totals + signature lines
+            let footerY = pageRect.height - margin - footerHeight + 8
+            drawText(
+                "合计 ¥\(total.amountText)（待报销 ¥\(unreimbursed.amountText)，已报销 ¥\(reimbursed.amountText)）",
+                in: CGRect(x: margin, y: footerY, width: contentWidth, height: 16),
+                font: .systemFont(ofSize: 11, weight: .semibold)
+            )
+            let signY = footerY + 22
+            let signWidth = (contentWidth - 32) / 3
+            for (offset, label) in ["报销人：", "审核人：", "日期："].enumerated() {
+                let x = margin + CGFloat(offset) * (signWidth + 16)
+                drawText(
+                    label,
+                    in: CGRect(x: x, y: signY, width: 48, height: 14),
+                    font: .systemFont(ofSize: 10),
+                    color: secondary
+                )
+                cg.setStrokeColor(cardBorder.cgColor)
+                cg.setLineWidth(0.8)
+                cg.move(to: CGPoint(x: x + 48, y: signY + 13))
+                cg.addLine(to: CGPoint(x: x + signWidth, y: signY + 13))
+                cg.strokePath()
+            }
+        }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("报销明细_一页版_\(Date().expenseFileDateText).pdf")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
     static func printPDF(at url: URL) {
         guard let data = try? Data(contentsOf: url) else { return }
         let controller = UIPrintInteractionController.shared

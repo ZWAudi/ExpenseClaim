@@ -408,3 +408,78 @@ extension Double {
         String(format: "%.2f", self)
     }
 }
+
+// MARK: - Backup / restore
+
+struct ExpenseBackup: Codable {
+    struct AttachmentFile: Codable {
+        var fileName: String
+        var dataBase64: String
+    }
+
+    var version: Int = 1
+    var exportedAt: Date = Date()
+    var expenses: [Expense]
+    var attachmentFiles: [AttachmentFile]
+}
+
+extension ExpenseStore {
+    func makeBackupFile() throws -> URL {
+        var files: [ExpenseBackup.AttachmentFile] = []
+        var seen = Set<String>()
+        for expense in expenses {
+            for attachment in expense.attachments where !seen.contains(attachment.fileName) {
+                seen.insert(attachment.fileName)
+                let url = attachmentURL(for: attachment)
+                if let data = try? Data(contentsOf: url) {
+                    files.append(.init(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
+                }
+            }
+        }
+        let backup = ExpenseBackup(expenses: expenses, attachmentFiles: files)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(backup)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("报销记账备份_\(Date().expenseFileDateText).json")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Restores records from a backup file. Existing record IDs are skipped,
+    /// so restoring the same backup twice never duplicates data.
+    func restoreBackup(from data: Data) throws -> (added: Int, skipped: Int) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let backup = try decoder.decode(ExpenseBackup.self, from: data)
+
+        try fileManager.createDirectory(at: attachmentsURL, withIntermediateDirectories: true)
+        for file in backup.attachmentFiles {
+            // Only accept plain file names from the backup.
+            let safeName = (file.fileName as NSString).lastPathComponent
+            guard safeName == file.fileName, !safeName.isEmpty,
+                  let fileData = Data(base64Encoded: file.dataBase64) else { continue }
+            let url = attachmentsURL.appendingPathComponent(safeName)
+            if !fileManager.fileExists(atPath: url.path) {
+                try? fileData.write(to: url, options: .atomic)
+            }
+        }
+
+        let existingIDs = Set(expenses.map(\.id))
+        var added = 0
+        var skipped = 0
+        for expense in backup.expenses {
+            if existingIDs.contains(expense.id) {
+                skipped += 1
+            } else {
+                expenses.append(expense)
+                added += 1
+            }
+        }
+        if added > 0 {
+            save()
+        }
+        return (added, skipped)
+    }
+}

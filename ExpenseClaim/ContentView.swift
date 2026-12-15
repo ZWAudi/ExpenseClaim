@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var sortOrder: ExpenseSort = .dateDescending
     @State private var searchText = ""
     @State private var showingEditor = false
+    @State private var showingBackupImporter = false
     @State private var editingExpense: Expense?
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
@@ -101,14 +102,30 @@ struct ContentView: View {
                             Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
                         }
                         .disabled(filteredExpenses.isEmpty)
+                        Button { exportOnePagePDF() } label: {
+                            Label("导出一页 PDF（自动排版，省纸）", systemImage: "doc.plaintext")
+                        }
+                        .disabled(filteredExpenses.isEmpty)
                         Button { exportCSV() } label: {
                             Label("导出 CSV 表格", systemImage: "tablecells")
                         }
                         .disabled(filteredExpenses.isEmpty)
                         Button { printPDF() } label: {
-                            Label("打印 PDF", systemImage: "printer")
+                            Label("打印 PDF 明细", systemImage: "printer")
                         }
                         .disabled(filteredExpenses.isEmpty)
+                        Button { printOnePagePDF() } label: {
+                            Label("打印一页版", systemImage: "printer.fill")
+                        }
+                        .disabled(filteredExpenses.isEmpty)
+                        Divider()
+                        Button { exportBackup() } label: {
+                            Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
+                        }
+                        .disabled(store.expenses.isEmpty)
+                        Button { showingBackupImporter = true } label: {
+                            Label("从备份恢复", systemImage: "externaldrive.badge.checkmark")
+                        }
                         Divider()
                         Picker("排序", selection: $sortOrder) {
                             ForEach(ExpenseSort.allCases) { item in
@@ -137,6 +154,13 @@ struct ContentView: View {
             }
             .sheet(item: $exportFile) { file in
                 ActivityView(items: [file.url])
+            }
+            .fileImporter(
+                isPresented: $showingBackupImporter,
+                allowedContentTypes: [.json, .data],
+                allowsMultipleSelection: false
+            ) { result in
+                importBackup(result)
             }
             .alert("提示", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -404,12 +428,63 @@ struct ContentView: View {
         }
     }
 
+    private func exportOnePagePDF() {
+        do {
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
+            exportFile = ExportFile(url: url)
+        } catch {
+            alertMessage = "导出一页 PDF 失败：\(error.localizedDescription)"
+        }
+    }
+
     private func exportCSV() {
         do {
             let url = try ExportService.makeCSV(expenses: filteredExpenses)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出表格失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportBackup() {
+        do {
+            let url = try store.makeBackupFile()
+            exportFile = ExportFile(url: url)
+        } catch {
+            alertMessage = "备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importBackup(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let data = try Data(contentsOf: url)
+                let outcome = try store.restoreBackup(from: data)
+                alertMessage = "恢复完成：新增 \(outcome.added) 条，跳过已存在的 \(outcome.skipped) 条。"
+                Haptics.success()
+            } catch {
+                alertMessage = "恢复失败，请确认选择的是报销记账的备份文件。"
+                Haptics.warning()
+            }
+        case .failure(let error):
+            alertMessage = "读取备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func printOnePagePDF() {
+        do {
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
+            ExportService.printPDF(at: url)
+        } catch {
+            alertMessage = "生成一页打印文件失败：\(error.localizedDescription)"
         }
     }
 
