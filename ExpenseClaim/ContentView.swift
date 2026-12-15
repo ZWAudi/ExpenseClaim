@@ -98,6 +98,7 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
+                      Group {
                         Button { exportPDF() } label: {
                             Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
                         }
@@ -118,6 +119,8 @@ struct ContentView: View {
                             Label("打印一页版", systemImage: "printer.fill")
                         }
                         .disabled(filteredExpenses.isEmpty)
+                      }
+                      Group {
                         Divider()
                         Button { exportBackup() } label: {
                             Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
@@ -132,6 +135,7 @@ struct ContentView: View {
                                 Text(item.title).tag(item)
                             }
                         }
+                      }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold))

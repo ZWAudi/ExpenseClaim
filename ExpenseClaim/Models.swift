@@ -43,9 +43,9 @@ struct Expense: Identifiable, Codable, Equatable {
 }
 
 final class ExpenseStore: ObservableObject {
-    @Published private(set) var expenses: [Expense] = []
+    @Published var expenses: [Expense] = []
 
-    private let fileManager = FileManager.default
+    let fileManager = FileManager.default
     private let thumbnailCache = NSCache<NSString, UIImage>()
     private var loadFailed = false
 
@@ -222,7 +222,7 @@ final class ExpenseStore: ObservableObject {
         }
     }
 
-    private func save() {
+    func save() {
         guard !loadFailed else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
