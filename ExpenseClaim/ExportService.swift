@@ -40,7 +40,8 @@ enum ExportService {
 
     // MARK: - PDF
 
-    static func makePDF(expenses: [Expense], store: ExpenseStore) throws -> URL {
+    static func makePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表") throws -> URL {
+        let title = sanitizedTitle(title)
         let sorted = expenses.sorted { $0.date < $1.date }
         let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89) // A4
         let margin: CGFloat = 36
@@ -48,7 +49,7 @@ enum ExportService {
 
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
-            kCGPDFContextTitle as String: "报销明细表",
+            kCGPDFContextTitle as String: title,
             kCGPDFContextCreator as String: "报销记账"
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: format)
@@ -77,7 +78,7 @@ enum ExportService {
             var pageNumber = 1
 
             func drawFooter() {
-                let left = "报销记账 · 报销明细表" as NSString
+                let left = "报销记账 · \(title)" as NSString
                 left.draw(
                     at: CGPoint(x: margin, y: pageRect.height - 28),
                     withAttributes: [.font: UIFont.systemFont(ofSize: 9), .foregroundColor: secondary]
@@ -202,7 +203,7 @@ enum ExportService {
             }
             context.cgContext.restoreGState()
 
-            drawText("报销明细表", in: CGRect(x: margin + 20, y: y + 16, width: 260, height: 34),
+            drawText(title, in: CGRect(x: margin + 20, y: y + 16, width: 260, height: 34),
                      font: UIFont.boldSystemFont(ofSize: 26), color: .white)
             drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条记录",
                      in: CGRect(x: margin + 20, y: y + 56, width: 330, height: 18),
@@ -464,7 +465,7 @@ enum ExportService {
         }
 
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("报销明细_\(Date().expenseFileDateText).pdf")
+            .appendingPathComponent("\(title)_\(Date().expenseFileDateText).pdf")
 
         if pdfAttachments.isEmpty {
             try mainData.write(to: url, options: .atomic)
@@ -627,7 +628,8 @@ enum ExportService {
     /// note; the left accent bar marks status (orange = 未报销,
     /// green = 已报销). Header carries the total, footer the
     /// 待报销/已报销 split and signature lines.
-    static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore) throws -> URL {
+    static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表") throws -> URL {
+        let title = sanitizedTitle(title)
         let sorted: [Expense] = expenses.sorted { $0.date < $1.date }
         let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89) // A4
         let margin: CGFloat = 28
@@ -641,7 +643,7 @@ enum ExportService {
 
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
-            kCGPDFContextTitle as String: "报销明细表",
+            kCGPDFContextTitle as String: title,
             kCGPDFContextCreator as String: "报销记账"
         ]
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect, format: format)
@@ -910,7 +912,7 @@ enum ExportService {
             }
             context.cgContext.restoreGState()
 
-            drawText("报销明细表",
+            drawText(title,
                      in: CGRect(x: margin + 16, y: margin + 9, width: 300, height: 26),
                      font: UIFont.boldSystemFont(ofSize: 19), color: .white)
             drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条记录",
@@ -982,9 +984,19 @@ enum ExportService {
         }
 
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("报销明细_\(Date().expenseFileDateText).pdf")
+            .appendingPathComponent("\(title)_\(Date().expenseFileDateText).pdf")
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    /// User-customizable export title; falls back to the default when blank
+    /// and strips characters that cannot appear in a file name.
+    static func sanitizedTitle(_ raw: String) -> String {
+        let cleaned = raw
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t"))
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "报销明细表" : String(cleaned.prefix(40))
     }
 
     static func printPDF(at url: URL) {

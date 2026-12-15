@@ -12,6 +12,9 @@ struct ContentView: View {
     @State private var searchText = ""
     @State private var showingEditor = false
     @State private var showingBackupImporter = false
+    @AppStorage("exportTitle") private var exportTitle = "报销明细表"
+    @State private var showingTitleEditor = false
+    @State private var draftTitle = ""
     @State private var editingExpense: Expense?
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
@@ -128,6 +131,18 @@ struct ContentView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .alert("导出标题", isPresented: $showingTitleEditor) {
+                TextField("例如：2026年12月差旅报销", text: $draftTitle)
+                Button("保存") {
+                    exportTitle = ExportService.sanitizedTitle(draftTitle)
+                }
+                Button("恢复默认") {
+                    exportTitle = "报销明细表"
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("导出和打印的标题会用这个，留空则用默认标题。")
+            }
         }
         .tint(.teal)
     }
@@ -189,6 +204,12 @@ struct ContentView: View {
                 Label("从备份恢复", systemImage: "externaldrive.badge.checkmark")
             }
             Divider()
+            Button {
+                draftTitle = exportTitle
+                showingTitleEditor = true
+            } label: {
+                Label("修改导出标题（当前：\(exportTitle)）", systemImage: "textformat")
+            }
             Picker("排序", selection: $sortOrder) {
                 ForEach(ExpenseSort.allCases) { item in
                     Text(item.title).tag(item)
@@ -451,7 +472,7 @@ struct ContentView: View {
 
     private func exportPDF() {
         do {
-            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store)
+            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
@@ -460,7 +481,7 @@ struct ContentView: View {
 
     private func exportOnePagePDF() {
         do {
-            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
@@ -511,7 +532,7 @@ struct ContentView: View {
 
     private func printOnePagePDF() {
         do {
-            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store)
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle)
             ExportService.printPDF(at: url)
         } catch {
             alertMessage = "生成打印文件失败：\(error.localizedDescription)"
@@ -520,7 +541,7 @@ struct ContentView: View {
 
     private func printPDF() {
         do {
-            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store)
+            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle)
             ExportService.printPDF(at: url)
         } catch {
             alertMessage = "生成打印文件失败：\(error.localizedDescription)"
