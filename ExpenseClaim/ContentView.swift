@@ -14,6 +14,8 @@ struct ContentView: View {
     @State private var showingBackupImporter = false
     @AppStorage("exportTitle") private var exportTitle = "报销明细表"
     @State private var showingTitleEditor = false
+    @State private var showingStatistics = false
+    @State private var showingBatchConfirm = false
     @State private var draftTitle = ""
     @State private var editingExpense: Expense?
     @State private var exportFile: ExportFile?
@@ -143,6 +145,20 @@ struct ContentView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .sheet(isPresented: $showingStatistics) {
+                StatisticsView(store: store)
+            }
+            .alert("全部标为已报销？", isPresented: $showingBatchConfirm) {
+                Button("标为已报销") {
+                    withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
+                        store.markReimbursed(ids: Set(filteredExpenses.map(\.id)))
+                    }
+                    Haptics.success()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("当前筛选的 \(filteredExpenses.count) 条记录将全部标为已报销。")
+            }
             .alert("导出标题", isPresented: $showingTitleEditor) {
                 TextField("例如：2026年12月差旅报销", text: $draftTitle)
                 Button("保存") {
@@ -208,6 +224,13 @@ struct ContentView: View {
     private var backupMenuItems: some View {
         Group {
             Divider()
+            Button { showingStatistics = true } label: {
+                Label("查看统计", systemImage: "chart.bar.fill")
+            }
+            Button { showingBatchConfirm = true } label: {
+                Label("当前筛选全部标为已报销", systemImage: "checkmark.circle.fill")
+            }
+            .disabled(filteredExpenses.allSatisfy { $0.isReimbursed })
             Button { exportBackup() } label: {
                 Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
             }
@@ -248,6 +271,8 @@ struct ContentView: View {
                         .foregroundStyle(.white.opacity(0.82))
                     Text(filteredTotal.currencyText)
                         .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.55, dampingFraction: 0.85), value: filteredTotal)
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -419,6 +444,7 @@ struct ContentView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .animation(.spring(response: 0.5, dampingFraction: 0.88), value: filteredExpenses.map(\.id))
         .contentMargins(.bottom, 96, for: .scrollContent)
     }
 
@@ -1230,4 +1256,184 @@ private enum Haptics {
 
 #Preview {
     ContentView()
+}
+
+// MARK: - Statistics
+
+/// Monthly trend, category breakdown and reimbursement progress, with
+/// spring-animated bars and ring. Purely derived from existing records.
+private struct StatisticsView: View {
+    @ObservedObject var store: ExpenseStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var appeared = false
+
+    private var monthlyTotals: [(label: String, total: Double)] {
+        let calendar = Calendar.current
+        let now = Date()
+        return (0..<6).reversed().map { offset in
+            let monthDate = calendar.date(byAdding: .month, value: -offset, to: now) ?? now
+            let key = monthDate.expenseMonthKey
+            let total = store.expenses
+                .filter { $0.date.expenseMonthKey == key }
+                .reduce(0) { $0 + $1.amount }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "M月"
+            return (formatter.string(from: monthDate), total)
+        }
+    }
+
+    private var categoryTotals: [(category: String, total: Double, count: Int)] {
+        Dictionary(grouping: store.expenses, by: \.category)
+            .map { category, items in
+                (category: category, total: items.reduce(0) { $0 + $1.amount }, count: items.count)
+            }
+            .sorted { $0.total > $1.total }
+    }
+
+    private var totalAmount: Double { store.expenses.reduce(0) { $0 + $1.amount } }
+    private var reimbursedRate: Double {
+        totalAmount > 0 ? store.reimbursedAmount / totalAmount : 0
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    progressCard
+                    monthlyCard
+                    categoryCard
+                }
+                .padding(16)
+            }
+            .background(AppBackground())
+            .navigationTitle("统计")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                withAnimation(.spring(response: 0.8, dampingFraction: 0.85).delay(0.1)) {
+                    appeared = true
+                }
+            }
+        }
+    }
+
+    private var progressCard: some View {
+        HStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .stroke(Color.teal.opacity(0.15), lineWidth: 12)
+                Circle()
+                    .trim(from: 0, to: appeared ? reimbursedRate : 0)
+                    .stroke(Color.teal, style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text("\(Int((reimbursedRate * 100).rounded()))%")
+                    .font(.headline.weight(.bold))
+                    .contentTransition(.numericText())
+            }
+            .frame(width: 92, height: 92)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("报销进度")
+                    .font(.headline)
+                Text("已报销 \(store.reimbursedAmount.currencyText)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text("待报销 \(store.unreimbursedAmount.currencyText)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text("共 \(store.expenses.count) 条 · 平均 \(store.expenses.isEmpty ? "¥0.00" : (totalAmount / Double(store.expenses.count)).currencyText)/条")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var monthlyCard: some View {
+        let maxTotal = max(monthlyTotals.map(\.total).max() ?? 0, 1)
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("近 6 个月")
+                .font(.headline)
+            HStack(alignment: .bottom, spacing: 12) {
+                ForEach(Array(monthlyTotals.enumerated()), id: \.offset) { index, item in
+                    VStack(spacing: 7) {
+                        Text(item.total > 0 ? item.total.amountText : "")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.teal.opacity(0.55), Color.teal],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .frame(height: appeared ? max(8, 110 * item.total / maxTotal) : 8)
+                            .animation(
+                                .spring(response: 0.75, dampingFraction: 0.82).delay(Double(index) * 0.06),
+                                value: appeared
+                            )
+                        Text(item.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(height: 160, alignment: .bottom)
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var categoryCard: some View {
+        let maxTotal = max(categoryTotals.map(\.total).max() ?? 0, 1)
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("类别汇总")
+                .font(.headline)
+            if categoryTotals.isEmpty {
+                Text("还没有记录")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(categoryTotals.enumerated()), id: \.offset) { index, item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label(item.category, systemImage: Expense.categorySymbol(item.category))
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Text("\(item.count) 条 · \(item.total.currencyText)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        GeometryReader { proxy in
+                            Capsule()
+                                .fill(Color.teal.opacity(0.18))
+                                .overlay(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.teal)
+                                        .frame(width: appeared ? proxy.size.width * item.total / maxTotal : 0)
+                                }
+                        }
+                        .frame(height: 8)
+                        .animation(
+                            .spring(response: 0.75, dampingFraction: 0.85).delay(Double(index) * 0.05),
+                            value: appeared
+                        )
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
 }

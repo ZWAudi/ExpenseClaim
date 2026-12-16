@@ -112,6 +112,18 @@ final class ExpenseStore: ObservableObject {
         save()
     }
 
+    /// Batch-mark records as reimbursed (e.g. after a claim is paid out).
+    func markReimbursed(ids: Set<UUID>) {
+        var changed = false
+        for index in expenses.indices where ids.contains(expenses[index].id) && !expenses[index].isReimbursed {
+            expenses[index].isReimbursed = true
+            changed = true
+        }
+        if changed {
+            save()
+        }
+    }
+
     func toggleReimbursed(_ expense: Expense) {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
         expenses[index].isReimbursed.toggle()
