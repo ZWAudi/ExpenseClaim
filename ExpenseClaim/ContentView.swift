@@ -18,6 +18,7 @@ struct ContentView: View {
     @State private var showingBatchConfirm = false
     @State private var draftTitle = ""
     @State private var editingExpense: Expense?
+    @State private var copyingExpense: Expense?
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
     @State private var recentlyDeleted: Expense?
@@ -129,6 +130,9 @@ struct ContentView: View {
             }
             .sheet(item: $editingExpense) { expense in
                 ExpenseEditorView(store: store, expense: expense)
+            }
+            .sheet(item: $copyingExpense) { expense in
+                ExpenseEditorView(store: store, expense: nil, template: expense)
             }
             .sheet(item: $exportFile) { file in
                 ActivityView(items: [file.url])
@@ -388,21 +392,41 @@ struct ContentView: View {
                 .background(Color.teal.opacity(0.10), in: Circle())
             Text(store.expenses.isEmpty ? "还没有报销记录" : "这个筛选下暂无记录")
                 .font(.headline)
-            Text("点右下角加号，导入付款截图或发票，填写金额和备注即可。")
+            Text(store.expenses.isEmpty
+                 ? "点右下角加号，导入付款截图或发票，填写金额和备注即可。"
+                 : "可能是筛选、月份或搜索把记录挡住了，清除后就能看到全部。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 36)
-            Button {
-                showingEditor = true
-            } label: {
-                Label("添加第一条", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
+            if store.expenses.isEmpty {
+                Button {
+                    showingEditor = true
+                } label: {
+                    Label("添加第一条", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+            } else {
+                Button {
+                    withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
+                        filter = .all
+                        monthKey = "all"
+                        searchText = ""
+                    }
+                    Haptics.light()
+                } label: {
+                    Label("清除筛选，看全部记录", systemImage: "line.3.horizontal.decrease.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.teal)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.bottom, 60)
@@ -452,6 +476,11 @@ struct ContentView: View {
                     .tint(.green)
                 }
                 .contextMenu {
+                    Button {
+                        copyingExpense = expense
+                    } label: {
+                        Label("复制一条（常报的打车、餐费）", systemImage: "doc.on.doc")
+                    }
                     Button {
                         store.toggleReimbursed(expense)
                     } label: {
@@ -788,6 +817,8 @@ private struct ExpenseEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: ExpenseStore
     let expense: Expense?
+    let template: Expense?
+    private let initialSnapshot: String
 
     @State private var title: String
     @State private var amountText: String
@@ -804,19 +835,55 @@ private struct ExpenseEditorView: View {
     @State private var previewAttachment: PendingAttachment?
     @State private var isSaving = false
     @State private var duplicateMessage: String?
+    @State private var showingDiscardConfirm = false
 
-    init(store: ExpenseStore, expense: Expense?) {
+    init(store: ExpenseStore, expense: Expense?, template: Expense? = nil) {
         self.store = store
         self.expense = expense
-        _title = State(initialValue: expense?.title ?? "")
-        _amountText = State(initialValue: expense.map { $0.amount.amountText } ?? "")
-        _date = State(initialValue: expense?.date ?? Date())
-        _category = State(initialValue: expense?.category ?? "餐饮")
-        _note = State(initialValue: expense?.note ?? "")
-        _isReimbursed = State(initialValue: expense?.isReimbursed ?? false)
-        _attachments = State(initialValue: (expense?.attachments ?? []).map {
+        self.template = template
+        // A copy starts from the template's matter/amount/category/note but
+        // with today's date, unreimbursed, and no attachments, so the old
+        // invoice screenshot is never submitted twice by accident.
+        let source = expense ?? template
+        let initialTitle = source?.title ?? ""
+        let initialAmount = source.map { $0.amount.amountText } ?? ""
+        let initialDate = expense?.date ?? Date()
+        let initialCategory = source?.category ?? "餐饮"
+        let initialNote = source?.note ?? ""
+        let initialReimbursed = expense?.isReimbursed ?? false
+        let initialAttachments = (expense?.attachments ?? []).map {
             PendingAttachment(existing: $0, data: nil, originalName: $0.originalName, kind: $0.kind)
-        })
+        }
+        _title = State(initialValue: initialTitle)
+        _amountText = State(initialValue: initialAmount)
+        _date = State(initialValue: initialDate)
+        _category = State(initialValue: initialCategory)
+        _note = State(initialValue: initialNote)
+        _isReimbursed = State(initialValue: initialReimbursed)
+        _attachments = State(initialValue: initialAttachments)
+        initialSnapshot = Self.snapshot(
+            title: initialTitle, amountText: initialAmount, date: initialDate,
+            category: initialCategory, note: initialNote,
+            isReimbursed: initialReimbursed,
+            attachmentIDs: initialAttachments.map { $0.id.uuidString }
+        )
+    }
+
+    private static func snapshot(
+        title: String, amountText: String, date: Date, category: String,
+        note: String, isReimbursed: Bool, attachmentIDs: [String]
+    ) -> String {
+        [title, amountText, String(date.timeIntervalSince1970), category, note,
+         String(isReimbursed), attachmentIDs.joined(separator: ",")]
+            .joined(separator: "|")
+    }
+
+    private var hasUnsavedChanges: Bool {
+        Self.snapshot(
+            title: title, amountText: amountText, date: date, category: category,
+            note: note, isReimbursed: isReimbursed,
+            attachmentIDs: attachments.map { $0.id.uuidString }
+        ) != initialSnapshot
     }
 
     var body: some View {
@@ -871,11 +938,7 @@ private struct ExpenseEditorView: View {
 
                 Section("事项") {
                     TextField("事项，例如：打车、午餐、酒店", text: $title)
-                    Picker("类别", selection: $category) {
-                        ForEach(Expense.categories, id: \.self) { item in
-                            Label(item, systemImage: Expense.categorySymbol(item)).tag(item)
-                        }
-                    }
+                    categoryChips
                     DatePicker("日期和时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
                     Toggle("已报销", isOn: $isReimbursed)
                 }
@@ -919,11 +982,17 @@ private struct ExpenseEditorView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppBackground())
-            .navigationTitle(expense == nil ? "添加报销" : "编辑报销")
+            .navigationTitle(expense != nil ? "编辑报销" : (template != nil ? "复制报销" : "添加报销"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            showingDiscardConfirm = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
@@ -952,6 +1021,11 @@ private struct ExpenseEditorView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .confirmationDialog("有未保存的修改，放弃吗？", isPresented: $showingDiscardConfirm, titleVisibility: .visible) {
+                Button("放弃修改", role: .destructive) { dismiss() }
+                Button("继续编辑", role: .cancel) {}
+            }
+            .interactiveDismissDisabled(hasUnsavedChanges)
             .alert("可能重复记录", isPresented: Binding(
                 get: { duplicateMessage != nil },
                 set: { if !$0 { duplicateMessage = nil } }
@@ -963,6 +1037,36 @@ private struct ExpenseEditorView: View {
             }
         }
         .tint(.teal)
+    }
+
+    private var categoryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Expense.categories, id: \.self) { item in
+                    let selected = category == item
+                    Button {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                            category = item
+                        }
+                        Haptics.light()
+                    } label: {
+                        Label(item, systemImage: Expense.categorySymbol(item))
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .background(
+                                selected ? Color.teal : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
     }
 
     private func attachmentCell(_ attachment: PendingAttachment) -> some View {
