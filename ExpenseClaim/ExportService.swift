@@ -350,9 +350,9 @@ enum ExportService {
             }
 
             // ---------- Totals + signatures ----------
-            ensureSpace(150)
+            ensureSpace(168)
             y += 4
-            let totalRect = CGRect(x: margin, y: y, width: contentWidth, height: 64)
+            let totalRect = CGRect(x: margin, y: y, width: contentWidth, height: 82)
             lightFill.setFill()
             UIBezierPath(roundedRect: totalRect, cornerRadius: 14).fill()
             cardBorder.setStroke()
@@ -362,9 +362,12 @@ enum ExportService {
             drawText("待报销 \(unreimbursed.currencyText)    已报销 \(reimbursed.currencyText)",
                      in: CGRect(x: margin + 16, y: y + 32, width: 330, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: ink)
+            drawText("合计大写：\(total.chineseUppercaseAmountText)",
+                     in: CGRect(x: margin + 16, y: y + 54, width: contentWidth - 32, height: 18),
+                     font: UIFont.systemFont(ofSize: 11), color: ink)
             drawText(total.currencyText, in: CGRect(x: pageRect.width - margin - 210, y: y + 16, width: 194, height: 34),
                      font: UIFont.boldSystemFont(ofSize: 24), color: teal, alignment: .right)
-            y += 88
+            y += 106
 
             let signatureTitles = ["报销人", "审核人", "日期"]
             let signatureWidth = (contentWidth - 40) / 3
@@ -625,8 +628,9 @@ enum ExportService {
     /// and font sizes adapt to the record count (see onePageLayout), so
     /// the whole list always fits on one sheet for printing.
     /// Each card shows thumbnail, title, amount, category, date/time and
-    /// note; the left accent bar marks status (orange = 未报销,
-    /// green = 已报销). Header carries the total, footer the
+    /// note; the left accent bar marks status in grayscale for
+    /// black-and-white printing (dark = 已报销, light = 未报销).
+    /// Header carries the total, footer the
     /// 待报销/已报销 split and signature lines.
     static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表") throws -> URL {
         let title = sanitizedTitle(title)
@@ -635,7 +639,7 @@ enum ExportService {
         let margin: CGFloat = 28
         let contentWidth: CGFloat = pageRect.width - margin * 2
         let headerHeight: CGFloat = 58
-        let footerHeight: CGFloat = 54
+        let footerHeight: CGFloat = 70
         let gridTop: CGFloat = margin + headerHeight + 10
         let footerTop: CGFloat = pageRect.height - margin - footerHeight
         let gridHeight: CGFloat = footerTop - 8 - gridTop
@@ -961,13 +965,16 @@ enum ExportService {
             drawText("待报销 \(unreimbursed.currencyText)    已报销 \(reimbursed.currencyText)",
                      in: CGRect(x: margin, y: footerTop + 7, width: 330, height: 17),
                      font: UIFont.boldSystemFont(ofSize: 11.5), color: ink)
-            drawText("左色条：橙色未报销 · 绿色已报销",
+            drawText("左侧竖条：深色已报销 · 浅色未报销",
                      in: CGRect(x: pageRect.width - margin - 230, y: footerTop + 9, width: 230, height: 14),
                      font: UIFont.systemFont(ofSize: 8.5), color: secondary, alignment: .right)
+            drawText("合计大写：\(total.chineseUppercaseAmountText)",
+                     in: CGRect(x: margin, y: footerTop + 27, width: contentWidth, height: 15),
+                     font: UIFont.systemFont(ofSize: 10), color: ink)
 
             let signatureTitles: [String] = ["报销人", "审核人", "日期"]
             let signatureWidth: CGFloat = (contentWidth - 40) / 3
-            let signatureY: CGFloat = footerTop + 34
+            let signatureY: CGFloat = footerTop + 48
             for (offset, title) in signatureTitles.enumerated() {
                 let x: CGFloat = margin + CGFloat(offset) * (signatureWidth + 20)
                 drawText(title,

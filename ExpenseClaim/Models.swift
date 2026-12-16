@@ -407,6 +407,100 @@ extension Double {
     var amountText: String {
         String(format: "%.2f", self)
     }
+
+    /// Formal Chinese uppercase amount （大写金额）, as used on printed
+    /// reimbursement forms, e.g. 1234.56 -> 壹仟贰佰叁拾肆元伍角陆分.
+    var chineseUppercaseAmountText: String {
+        let cents = Int64((abs(self) * 100).rounded())
+        let integer = cents / 100
+        let fraction = cents % 100
+        let jiao = fraction / 10
+        let fen = fraction % 10
+        let digits = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"]
+        let smallUnits = ["", "拾", "佰", "仟"]
+        let groupUnits = ["", "万", "亿", "兆"]
+
+        func groupText(_ value: Int64) -> String {
+            var text = ""
+            var pendingZero = false
+            var position = 3
+            while position >= 0 {
+                var divisor: Int64 = 1
+                for _ in 0..<position { divisor *= 10 }
+                let digit = (value / divisor) % 10
+                if digit == 0 {
+                    if !text.isEmpty, value % divisor != 0 {
+                        pendingZero = true
+                    }
+                } else {
+                    if pendingZero {
+                        text += "零"
+                        pendingZero = false
+                    }
+                    text += digits[Int(digit)] + smallUnits[position]
+                }
+                position -= 1
+            }
+            return text
+        }
+
+        var result: String
+        if integer == 0 {
+            result = "零元"
+        } else {
+            var groups: [Int64] = []
+            var remaining = integer
+            while remaining > 0 {
+                groups.append(remaining % 10000)
+                remaining /= 10000
+            }
+            result = ""
+            var pendingZero = false
+            var groupIndex = groups.count - 1
+            while groupIndex >= 0 {
+                let value = groups[groupIndex]
+                if value == 0 {
+                    let hasLowerNonZero = groups[..<groupIndex].contains { $0 != 0 }
+                    if !result.isEmpty, hasLowerNonZero {
+                        pendingZero = true
+                    }
+                } else {
+                    if pendingZero, !result.hasSuffix("零") {
+                        result += "零"
+                    }
+                    pendingZero = false
+                    // A lower group starting with zeros needs a 零 after
+                    // the higher group, e.g. 10001 -> 壹万零壹.
+                    if !result.isEmpty, value < 1000, !result.hasSuffix("零") {
+                        result += "零"
+                    }
+                    let unit = groupIndex < groupUnits.count ? groupUnits[groupIndex] : ""
+                    result += groupText(value) + unit
+                }
+                groupIndex -= 1
+            }
+            result += "元"
+        }
+
+        if jiao == 0, fen == 0 {
+            result += "整"
+        } else {
+            if jiao > 0 {
+                result += digits[Int(jiao)] + "角"
+            } else if integer > 0 {
+                result += "零"
+            }
+            if fen > 0 {
+                result += digits[Int(fen)] + "分"
+            } else {
+                result += "整"
+            }
+        }
+        if integer == 0, jiao == 0, fen > 0 {
+            result = digits[Int(fen)] + "分"
+        }
+        return result
+    }
 }
 
 // MARK: - Backup / restore
@@ -421,22 +515,33 @@ struct ExpenseBackup: Codable {
     var exportedAt: Date = Date()
     var expenses: [Expense]
     var attachmentFiles: [AttachmentFile]
+    /// Custom export title, so a restore on a new phone keeps it.
+    /// Optional so backups made by older versions still decode.
+    var exportTitle: String?
 }
 
 extension ExpenseStore {
-    func makeBackupFile() throws -> URL {
+    func makeBackupFile(exportTitle: String? = nil) throws -> URL {
         var files: [ExpenseBackup.AttachmentFile] = []
         var seen = Set<String>()
         for expense in expenses {
             for attachment in expense.attachments where !seen.contains(attachment.fileName) {
                 seen.insert(attachment.fileName)
                 let url = attachmentURL(for: attachment)
-                if let data = try? Data(contentsOf: url) {
-                    files.append(ExpenseBackup.AttachmentFile(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
+                // Never write a silently incomplete backup: if an
+                // attachment file is missing, say so instead of
+                // producing a backup that restores broken records.
+                guard let data = try? Data(contentsOf: url) else {
+                    throw NSError(
+                        domain: "ExpenseClaim",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "附件「\(attachment.originalName)」文件缺失，备份已取消，以免备份不完整。"]
+                    )
                 }
+                files.append(ExpenseBackup.AttachmentFile(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
             }
         }
-        let backup = ExpenseBackup(expenses: expenses, attachmentFiles: files)
+        let backup = ExpenseBackup(expenses: expenses, attachmentFiles: files, exportTitle: exportTitle)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
@@ -449,7 +554,7 @@ extension ExpenseStore {
 
     /// Restores records from a backup file. Existing record IDs are skipped,
     /// so restoring the same backup twice never duplicates data.
-    func restoreBackup(from data: Data) throws -> (added: Int, skipped: Int) {
+    func restoreBackup(from data: Data) throws -> (added: Int, skipped: Int, missingAttachments: Int, exportTitle: String?) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let backup = try decoder.decode(ExpenseBackup.self, from: data)
@@ -480,6 +585,19 @@ extension ExpenseStore {
         if added > 0 {
             save()
         }
-        return (added: added, skipped: skipped)
+        // Count attachments whose files are still missing after the
+        // restore (e.g. an incomplete backup), so the user is told
+        // instead of discovering broken records later.
+        var missingAttachments = 0
+        var countedNames = Set<String>()
+        for expense in backup.expenses {
+            for attachment in expense.attachments where !countedNames.contains(attachment.fileName) {
+                countedNames.insert(attachment.fileName)
+                if !fileManager.fileExists(atPath: attachmentURL(for: attachment).path) {
+                    missingAttachments += 1
+                }
+            }
+        }
+        return (added: added, skipped: skipped, missingAttachments: missingAttachments, exportTitle: backup.exportTitle)
     }
 }

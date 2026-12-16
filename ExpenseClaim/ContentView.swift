@@ -499,7 +499,7 @@ struct ContentView: View {
 
     private func exportBackup() {
         do {
-            let url = try store.makeBackupFile()
+            let url = try store.makeBackupFile(exportTitle: exportTitle)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "备份失败：\(error.localizedDescription)"
@@ -518,8 +518,15 @@ struct ContentView: View {
             }
             do {
                 let data = try Data(contentsOf: url)
-                let outcome: (added: Int, skipped: Int) = try store.restoreBackup(from: data)
-                alertMessage = "恢复完成：新增 \(outcome.added) 条，跳过已存在的 \(outcome.skipped) 条。"
+                let outcome = try store.restoreBackup(from: data)
+                if let restoredTitle = outcome.exportTitle, !restoredTitle.isEmpty {
+                    exportTitle = ExportService.sanitizedTitle(restoredTitle)
+                }
+                var message = "恢复完成：新增 \(outcome.added) 条，跳过已存在的 \(outcome.skipped) 条。"
+                if outcome.missingAttachments > 0 {
+                    message += "注意：有 \(outcome.missingAttachments) 个附件文件缺失，相关记录的附件无法查看。"
+                }
+                alertMessage = message
                 Haptics.success()
             } catch {
                 alertMessage = "恢复失败，请确认选择的是报销记账的备份文件。"
@@ -734,6 +741,7 @@ private struct ExpenseEditorView: View {
     @State private var isRecognizing = false
     @State private var previewAttachment: PendingAttachment?
     @State private var isSaving = false
+    @State private var duplicateMessage: String?
 
     init(store: ExpenseStore, expense: Expense?) {
         self.store = store
@@ -882,6 +890,15 @@ private struct ExpenseEditorView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .alert("可能重复记录", isPresented: Binding(
+                get: { duplicateMessage != nil },
+                set: { if !$0 { duplicateMessage = nil } }
+            )) {
+                Button("返回检查", role: .cancel) {}
+                Button("仍然保存") { save(allowDuplicate: true) }
+            } message: {
+                Text(duplicateMessage ?? "")
+            }
         }
         .tint(.teal)
     }
@@ -1013,7 +1030,7 @@ private struct ExpenseEditorView: View {
         }
     }
 
-    private func save() {
+    private func save(allowDuplicate: Bool = false) {
         var normalizedAmount = amountText
             .replacingOccurrences(of: "¥", with: "")
             .replacingOccurrences(of: "￥", with: "")
@@ -1031,6 +1048,23 @@ private struct ExpenseEditorView: View {
             alertMessage = "请填写正确的金额。"
             Haptics.warning()
             return
+        }
+
+        // Guard against claiming the same expense twice: warn when an
+        // existing record has the same amount, category and day.
+        if !allowDuplicate {
+            let cents = Int((amount * 100).rounded())
+            let duplicate = store.expenses.first { existing in
+                existing.id != expense?.id
+                    && Int((existing.amount * 100).rounded()) == cents
+                    && existing.category == category
+                    && Calendar.current.isDate(existing.date, inSameDayAs: date)
+            }
+            if let duplicate {
+                duplicateMessage = "已有一条相同金额的\(category)记录：「\(duplicate.title)」\(duplicate.amount.currencyText)，\(duplicate.date.expenseDateTimeText)。确定不是重复记账吗？"
+                Haptics.warning()
+                return
+            }
         }
 
         isSaving = true
