@@ -58,6 +58,18 @@ struct ContentView: View {
         filteredExpenses.reduce(0) { $0 + $1.amount }
     }
 
+    /// What the current export actually contains, printed on the export
+    /// itself so a filtered table is never mistaken for the full list.
+    private var exportScope: String {
+        let monthTitle: String = monthOptions.first { $0.key == monthKey }?.title ?? "全部月份"
+        var parts: [String] = [filter.title, monthTitle]
+        let query: String = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            parts.append("搜索「\(String(query.prefix(8)))」")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private var categoryTotals: [(category: String, total: Double, count: Int)] {
         Dictionary(grouping: filteredExpenses, by: \.category)
             .map { category, items in
@@ -170,15 +182,15 @@ struct ContentView: View {
     private var exportMenuItems: some View {
         Group {
             Button { exportPDF() } label: {
-                Label("导出 PDF 明细（含缩略图）", systemImage: "doc.richtext")
+                Label("导出 PDF 明细（当前筛选 \(filteredExpenses.count) 条）", systemImage: "doc.richtext")
             }
             .disabled(filteredExpenses.isEmpty)
             Button { exportOnePagePDF() } label: {
-                Label("导出 PDF（单页排版，省纸）", systemImage: "doc.plaintext")
+                Label("导出 PDF 单页排版（当前筛选 \(filteredExpenses.count) 条）", systemImage: "doc.plaintext")
             }
             .disabled(filteredExpenses.isEmpty)
             Button { exportCSV() } label: {
-                Label("导出 CSV 表格", systemImage: "tablecells")
+                Label("导出 CSV 表格（当前筛选 \(filteredExpenses.count) 条）", systemImage: "tablecells")
             }
             .disabled(filteredExpenses.isEmpty)
             Button { printPDF() } label: {
@@ -472,7 +484,7 @@ struct ContentView: View {
 
     private func exportPDF() {
         do {
-            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle)
+            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle, scope: exportScope)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
@@ -481,7 +493,7 @@ struct ContentView: View {
 
     private func exportOnePagePDF() {
         do {
-            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle)
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle, scope: exportScope)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出 PDF 失败：\(error.localizedDescription)"
@@ -490,7 +502,7 @@ struct ContentView: View {
 
     private func exportCSV() {
         do {
-            let url = try ExportService.makeCSV(expenses: filteredExpenses)
+            let url = try ExportService.makeCSV(expenses: filteredExpenses, scope: exportScope)
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "导出表格失败：\(error.localizedDescription)"
@@ -539,7 +551,7 @@ struct ContentView: View {
 
     private func printOnePagePDF() {
         do {
-            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle)
+            let url = try ExportService.makeOnePagePDF(expenses: filteredExpenses, store: store, title: exportTitle, scope: exportScope)
             ExportService.printPDF(at: url)
         } catch {
             alertMessage = "生成打印文件失败：\(error.localizedDescription)"
@@ -548,7 +560,7 @@ struct ContentView: View {
 
     private func printPDF() {
         do {
-            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle)
+            let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle, scope: exportScope)
             ExportService.printPDF(at: url)
         } catch {
             alertMessage = "生成打印文件失败：\(error.localizedDescription)"

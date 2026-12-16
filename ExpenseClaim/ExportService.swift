@@ -6,7 +6,7 @@ import UIKit
 enum ExportService {
     // MARK: - CSV
 
-    static func makeCSV(expenses: [Expense]) throws -> URL {
+    static func makeCSV(expenses: [Expense], scope: String = "") throws -> URL {
         var lines: [String] = []
         lines.append(["序号", "日期", "时间", "类别", "事项", "金额（元）", "备注", "附件数", "状态"].map(csvEscape).joined(separator: ","))
 
@@ -30,6 +30,9 @@ enum ExportService {
         let unreimbursed = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
         let reimbursed = sorted.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount }
         lines.append(["", "", "", "", "合计", total.amountText, "待报销 \(unreimbursed.amountText) 元，已报销 \(reimbursed.amountText) 元", "", ""].map(csvEscape).joined(separator: ","))
+        if !scope.isEmpty {
+            lines.append(["", "", "", "", "导出范围", "", scope, "", ""].map(csvEscape).joined(separator: ","))
+        }
 
         let content = "\u{FEFF}" + lines.joined(separator: "\r\n")
         let url = FileManager.default.temporaryDirectory
@@ -40,7 +43,7 @@ enum ExportService {
 
     // MARK: - PDF
 
-    static func makePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表") throws -> URL {
+    static func makePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表", scope: String = "") throws -> URL {
         let title = sanitizedTitle(title)
         let sorted = expenses.sorted { $0.date < $1.date }
         let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89) // A4
@@ -185,7 +188,7 @@ enum ExportService {
             // ---------- Header ----------
             beginPage()
 
-            let headerRect = CGRect(x: margin, y: y, width: contentWidth, height: 118)
+            let headerRect = CGRect(x: margin, y: y, width: contentWidth, height: 136)
             let headerPath = UIBezierPath(roundedRect: headerRect, cornerRadius: 18)
             context.cgContext.saveGState()
             headerPath.addClip()
@@ -208,8 +211,13 @@ enum ExportService {
             drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条记录",
                      in: CGRect(x: margin + 20, y: y + 56, width: 330, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
+            if !scope.isEmpty {
+                drawText("导出范围：\(scope)",
+                         in: CGRect(x: margin + 20, y: y + 80, width: 330, height: 18),
+                         font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
+            }
             drawText("待报销 \(unreimbursed.currencyText) · 已报销 \(reimbursed.currencyText)",
-                     in: CGRect(x: margin + 20, y: y + 80, width: 330, height: 18),
+                     in: CGRect(x: margin + 20, y: y + 104, width: 330, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
 
             drawText("合计金额", in: CGRect(x: pageRect.width - margin - 190, y: y + 18, width: 170, height: 18),
@@ -217,7 +225,7 @@ enum ExportService {
             drawText(total.currencyText, in: CGRect(x: pageRect.width - margin - 220, y: y + 40, width: 200, height: 40),
                      font: UIFont.boldSystemFont(ofSize: 28), color: .white, alignment: .right)
 
-            y += 134
+            y += 152
 
             // ---------- Category summary ----------
             if !categoryTotals.isEmpty {
@@ -632,7 +640,7 @@ enum ExportService {
     /// black-and-white printing (dark = 已报销, light = 未报销).
     /// Header carries the total, footer the
     /// 待报销/已报销 split and signature lines.
-    static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表") throws -> URL {
+    static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表", scope: String = "") throws -> URL {
         let title = sanitizedTitle(title)
         let sorted: [Expense] = expenses.sorted { $0.date < $1.date }
         let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89) // A4
@@ -919,8 +927,9 @@ enum ExportService {
             drawText(title,
                      in: CGRect(x: margin + 16, y: margin + 9, width: 300, height: 26),
                      font: UIFont.boldSystemFont(ofSize: 19), color: .white)
-            drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条记录",
-                     in: CGRect(x: margin + 16, y: margin + 38, width: 320, height: 15),
+            let scopeText: String = scope.isEmpty ? "" : "    范围：\(scope)"
+            drawText("导出时间：\(Date().expenseDateTimeText)    共 \(sorted.count) 条\(scopeText)",
+                     in: CGRect(x: margin + 16, y: margin + 38, width: 350, height: 15),
                      font: UIFont.systemFont(ofSize: 9.5), color: UIColor.white.withAlphaComponent(0.86))
             drawText("合计金额",
                      in: CGRect(x: pageRect.width - margin - 190, y: margin + 8, width: 174, height: 14),
