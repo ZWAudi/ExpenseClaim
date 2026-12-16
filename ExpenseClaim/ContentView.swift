@@ -278,7 +278,7 @@ struct ContentView: View {
                         .minimumScaleFactor(0.7)
                 }
                 Spacer()
-                Image(systemName: "receipt.fill")
+                Image(systemName: "chart.bar.fill")
                     .font(.title2)
                     .foregroundStyle(.white.opacity(0.9))
                     .padding(11)
@@ -321,6 +321,12 @@ struct ContentView: View {
         )
         .shadow(color: .teal.opacity(0.25), radius: 16, y: 8)
         .padding(.horizontal, 16)
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .onTapGesture {
+            Haptics.light()
+            showingStatistics = true
+        }
+        .accessibilityHint("点按查看统计")
     }
 
     private func summaryPill(title: String, value: String) -> some View {
@@ -348,6 +354,9 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .onChange(of: filter) { _, _ in
+                Haptics.light()
+            }
 
             Menu {
                 Picker("月份", selection: $monthKey) {
@@ -411,6 +420,20 @@ struct ContentView: View {
                 .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    Button {
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
+                            store.toggleReimbursed(expense)
+                        }
+                        Haptics.success()
+                    } label: {
+                        Label(
+                            expense.isReimbursed ? "未报销" : "已报销",
+                            systemImage: expense.isReimbursed ? "arrow.uturn.backward" : "checkmark.circle.fill"
+                        )
+                    }
+                    .tint(.teal)
+                }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
                         deleteWithUndo(expense)
@@ -464,6 +487,7 @@ struct ContentView: View {
             .background(Color.teal, in: Capsule())
             .shadow(color: .teal.opacity(0.35), radius: 14, y: 7)
         }
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("添加报销记录")
     }
 
@@ -1249,6 +1273,10 @@ private enum Haptics {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
+    static func light() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     static func warning() {
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
@@ -1435,5 +1463,15 @@ private struct StatisticsView: View {
         }
         .padding(18)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+
+/// Springy press feedback for prominent buttons.
+private struct PressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .animation(.spring(response: 0.32, dampingFraction: 0.62), value: configuration.isPressed)
     }
 }
