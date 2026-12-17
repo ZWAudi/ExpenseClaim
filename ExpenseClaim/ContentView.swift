@@ -22,6 +22,8 @@ struct ContentView: View {
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
     @State private var recentlyDeleted: Expense?
+    @State private var pendingExport: PendingExportAction?
+    @AppStorage("lastBackupAt") private var lastBackupAt: Double = 0
     @State private var pendingDeletionTasks: [UUID: Task<Void, Never>] = [:]
 
     private var monthOptions: [(key: String, title: String)] {
@@ -73,6 +75,30 @@ struct ContentView: View {
         return parts.joined(separator: " · ")
     }
 
+    /// Records in the current filter with no payment screenshot / invoice.
+    /// Checked before exporting or printing so a claim is not sent in
+    /// missing its vouchers and bounced back.
+    private var missingAttachmentExpenses: [Expense] {
+        filteredExpenses.filter { $0.attachments.isEmpty }
+    }
+
+    private var missingAttachmentTotal: Double {
+        missingAttachmentExpenses.reduce(0) { $0 + $1.amount }
+    }
+
+    private var backupIsStale: Bool {
+        guard lastBackupAt > 0, !store.expenses.isEmpty else { return false }
+        return Date().timeIntervalSince1970 - lastBackupAt > 14 * 24 * 60 * 60
+    }
+
+    private var lastBackupText: String {
+        guard lastBackupAt > 0 else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return "（上次：\(formatter.string(from: Date(timeIntervalSince1970: lastBackupAt)))）"
+    }
+
     private var categoryTotals: [(category: String, total: Double, count: Int)] {
         Dictionary(grouping: filteredExpenses, by: \.category)
             .map { category, items in
@@ -88,6 +114,26 @@ struct ContentView: View {
 
                 VStack(spacing: 14) {
                     summaryCard
+                    if backupIsStale {
+                        Button { exportBackup() } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "externaldrive.badge.exclamationmark")
+                                Text("已经两周多没备份了，数据只存在手机里，点这里备份一次")
+                                    .font(.caption.weight(.medium))
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                     filterBar
 
                     if filteredExpenses.isEmpty {
@@ -163,6 +209,24 @@ struct ContentView: View {
             } message: {
                 Text("当前筛选的 \(filteredExpenses.count) 条记录将全部标为已报销。")
             }
+            .confirmationDialog(
+                "有 \(missingAttachmentExpenses.count) 条记录没有凭证附件",
+                isPresented: Binding(
+                    get: { pendingExport != nil },
+                    set: { if !$0 { pendingExport = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("仍然继续") {
+                    if let action = pendingExport {
+                        pendingExport = nil
+                        performExport(action)
+                    }
+                }
+                Button("先去补附件", role: .cancel) { pendingExport = nil }
+            } message: {
+                Text("当前筛选里有 \(missingAttachmentExpenses.count) 条（共 \(missingAttachmentTotal.currencyText)）没附付款截图或发票，交上去可能被退回。列表里标「无凭证」的就是这几条。")
+            }
             .alert("导出标题", isPresented: $showingTitleEditor) {
                 TextField("例如：2026年12月差旅报销", text: $draftTitle)
                 Button("保存") {
@@ -201,23 +265,23 @@ struct ContentView: View {
     @ViewBuilder
     private var exportMenuItems: some View {
         Group {
-            Button { exportPDF() } label: {
+            Button { requestExport(.pdf) } label: {
                 Label("导出 PDF 明细（当前筛选 \(filteredExpenses.count) 条）", systemImage: "doc.richtext")
             }
             .disabled(filteredExpenses.isEmpty)
-            Button { exportOnePagePDF() } label: {
+            Button { requestExport(.onePagePDF) } label: {
                 Label("导出 PDF 单页排版（当前筛选 \(filteredExpenses.count) 条）", systemImage: "doc.plaintext")
             }
             .disabled(filteredExpenses.isEmpty)
-            Button { exportCSV() } label: {
+            Button { requestExport(.csv) } label: {
                 Label("导出 CSV 表格（当前筛选 \(filteredExpenses.count) 条）", systemImage: "tablecells")
             }
             .disabled(filteredExpenses.isEmpty)
-            Button { printPDF() } label: {
+            Button { requestExport(.print) } label: {
                 Label("打印 PDF 明细", systemImage: "printer")
             }
             .disabled(filteredExpenses.isEmpty)
-            Button { printOnePagePDF() } label: {
+            Button { requestExport(.printOnePage) } label: {
                 Label("打印（单页排版）", systemImage: "printer.fill")
             }
             .disabled(filteredExpenses.isEmpty)
@@ -236,7 +300,7 @@ struct ContentView: View {
             }
             .disabled(filteredExpenses.allSatisfy { $0.isReimbursed })
             Button { exportBackup() } label: {
-                Label("备份全部数据（含附件）", systemImage: "externaldrive.badge.plus")
+                Label("备份全部数据（含附件）\(lastBackupText)", systemImage: "externaldrive.badge.plus")
             }
             .disabled(store.expenses.isEmpty)
             Button { showingBackupImporter = true } label: {
@@ -561,6 +625,25 @@ struct ContentView: View {
 
     // MARK: - Export actions
 
+    private func requestExport(_ action: PendingExportAction) {
+        if missingAttachmentExpenses.isEmpty {
+            performExport(action)
+        } else {
+            Haptics.warning()
+            pendingExport = action
+        }
+    }
+
+    private func performExport(_ action: PendingExportAction) {
+        switch action {
+        case .pdf: exportPDF()
+        case .onePagePDF: exportOnePagePDF()
+        case .csv: exportCSV()
+        case .print: printPDF()
+        case .printOnePage: printOnePagePDF()
+        }
+    }
+
     private func exportPDF() {
         do {
             let url = try ExportService.makePDF(expenses: filteredExpenses, store: store, title: exportTitle, scope: exportScope)
@@ -591,6 +674,7 @@ struct ContentView: View {
     private func exportBackup() {
         do {
             let url = try store.makeBackupFile(exportTitle: exportTitle)
+            lastBackupAt = Date().timeIntervalSince1970
             exportFile = ExportFile(url: url)
         } catch {
             alertMessage = "备份失败：\(error.localizedDescription)"
@@ -700,6 +784,14 @@ private enum ExpenseSort: String, CaseIterable, Identifiable {
     }
 }
 
+private enum PendingExportAction {
+    case pdf
+    case onePagePDF
+    case csv
+    case print
+    case printOnePage
+}
+
 private struct ExportFile: Identifiable {
     let id = UUID()
     let url: URL
@@ -736,7 +828,11 @@ private struct ExpenseRow: View {
                         .lineLimit(2)
                 }
 
-                if !expense.attachments.isEmpty {
+                if expense.attachments.isEmpty {
+                    Label("无凭证", systemImage: "exclamationmark.circle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                } else {
                     Label("\(expense.attachments.count) 个附件", systemImage: "paperclip")
                         .font(.caption2)
                         .foregroundStyle(.teal)
