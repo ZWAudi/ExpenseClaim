@@ -16,6 +16,33 @@ struct ExpenseAttachment: Identifiable, Codable, Equatable {
     var kind: AttachmentKind
 }
 
+/// Three-step claim flow: not yet submitted, submitted and waiting for
+/// the money, and paid out. The middle step stops a submitted batch
+/// from being exported and claimed a second time.
+enum ExpenseStatus: String, Codable, CaseIterable, Identifiable {
+    case pending
+    case submitted
+    case reimbursed
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pending: return "未报销"
+        case .submitted: return "已提交"
+        case .reimbursed: return "已报销"
+        }
+    }
+
+    var next: ExpenseStatus {
+        switch self {
+        case .pending: return .submitted
+        case .submitted: return .reimbursed
+        case .reimbursed: return .pending
+        }
+    }
+}
+
 struct Expense: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var title: String
@@ -25,7 +52,25 @@ struct Expense: Identifiable, Codable, Equatable {
     var note: String
     var attachments: [ExpenseAttachment]
     var isReimbursed: Bool
+    /// Optional so records and backups from older versions still decode;
+    /// when absent the status falls back to the old isReimbursed flag.
+    var statusRaw: String? = nil
     var createdAt: Date = Date()
+
+    var status: ExpenseStatus {
+        get {
+            if let statusRaw, let value = ExpenseStatus(rawValue: statusRaw) {
+                return value
+            }
+            return isReimbursed ? .reimbursed : .pending
+        }
+        set {
+            statusRaw = newValue.rawValue
+            // Keep the old flag in sync so downgrading to an older
+            // version still shows paid-out records correctly.
+            isReimbursed = newValue == .reimbursed
+        }
+    }
 
     static let categories = ["餐饮", "交通", "住宿", "办公", "通讯", "医疗", "其他"]
 
@@ -71,8 +116,9 @@ final class ExpenseStore: ObservableObject {
     }
 
     var totalAmount: Double { expenses.reduce(0) { $0 + $1.amount } }
-    var unreimbursedAmount: Double { expenses.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount } }
-    var reimbursedAmount: Double { expenses.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount } }
+    var unreimbursedAmount: Double { expenses.filter { $0.status == .pending }.reduce(0) { $0 + $1.amount } }
+    var submittedAmount: Double { expenses.filter { $0.status == .submitted }.reduce(0) { $0 + $1.amount } }
+    var reimbursedAmount: Double { expenses.filter { $0.status == .reimbursed }.reduce(0) { $0 + $1.amount } }
 
     func add(_ expense: Expense) {
         expenses.append(expense)
@@ -112,11 +158,12 @@ final class ExpenseStore: ObservableObject {
         save()
     }
 
-    /// Batch-mark records as reimbursed (e.g. after a claim is paid out).
-    func markReimbursed(ids: Set<UUID>) {
+    /// Batch-set the status of records (e.g. mark a printed batch as
+    /// submitted, or mark it reimbursed once the money arrives).
+    func setStatus(_ status: ExpenseStatus, ids: Set<UUID>) {
         var changed = false
-        for index in expenses.indices where ids.contains(expenses[index].id) && !expenses[index].isReimbursed {
-            expenses[index].isReimbursed = true
+        for index in expenses.indices where ids.contains(expenses[index].id) && expenses[index].status != status {
+            expenses[index].status = status
             changed = true
         }
         if changed {
@@ -124,10 +171,15 @@ final class ExpenseStore: ObservableObject {
         }
     }
 
-    func toggleReimbursed(_ expense: Expense) {
+    func setStatus(_ status: ExpenseStatus, for expense: Expense) {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
-        expenses[index].isReimbursed.toggle()
+        expenses[index].status = status
         save()
+    }
+
+    /// Swipe action: 未报销 -> 已提交 -> 已报销 -> 未报销.
+    func advanceStatus(_ expense: Expense) {
+        setStatus(expense.status.next, for: expense)
     }
 
     func attachmentURL(for attachment: ExpenseAttachment) -> URL {
@@ -313,14 +365,14 @@ enum AmountRecognizer {
 
     static func parseAmounts(from lines: [String]) -> [AmountCandidate] {
         var scored: [(amount: Double, score: Int)] = []
-        let keywords = ["实付", "付款", "支付", "金额", "合计", "总计", "应付", "消费", "¥", "￥", "CNY", "RMB"]
+        let keywords = ["价税合计", "小写", "实付", "付款", "支付", "金额", "合计", "总计", "应付", "消费", "¥", "￥", "CNY", "RMB"]
 
         for line in lines {
             let normalized = line
                 .replacingOccurrences(of: "，", with: ",")
                 .replacingOccurrences(of: "．", with: ".")
             let hasKeyword = keywords.contains { normalized.contains($0) }
-            let isExcludedContext = ["订单号", "交易号", "流水号", "卡号", "手机号", "电话", "时间", "日期"].contains { normalized.contains($0) }
+            let isExcludedContext = ["订单号", "交易号", "流水号", "卡号", "手机号", "电话", "时间", "日期", "发票号码", "发票代码", "纳税人识别号", "校验码", "税率"].contains { normalized.contains($0) }
                 && !normalized.contains("¥") && !normalized.contains("￥")
             if isExcludedContext { continue }
 

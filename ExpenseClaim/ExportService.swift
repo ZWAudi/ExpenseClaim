@@ -21,15 +21,16 @@ enum ExportService {
                 expense.amount.amountText,
                 expense.note,
                 "\(expense.attachments.count)",
-                expense.isReimbursed ? "已报销" : "未报销"
+                expense.status.title
             ]
             lines.append(row.map(csvEscape).joined(separator: ","))
         }
 
         let total = sorted.reduce(0) { $0 + $1.amount }
-        let unreimbursed = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
-        let reimbursed = sorted.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount }
-        lines.append(["", "", "", "", "合计", total.amountText, "待报销 \(unreimbursed.amountText) 元，已报销 \(reimbursed.amountText) 元", "", ""].map(csvEscape).joined(separator: ","))
+        let unreimbursed = sorted.filter { $0.status == .pending }.reduce(0) { $0 + $1.amount }
+        let submitted = sorted.filter { $0.status == .submitted }.reduce(0) { $0 + $1.amount }
+        let reimbursed = sorted.filter { $0.status == .reimbursed }.reduce(0) { $0 + $1.amount }
+        lines.append(["", "", "", "", "合计", total.amountText, "待报销 \(unreimbursed.amountText) 元，已提交 \(submitted.amountText) 元，已报销 \(reimbursed.amountText) 元", "", ""].map(csvEscape).joined(separator: ","))
         if !scope.isEmpty {
             lines.append(["", "", "", "", "导出范围", "", scope, "", ""].map(csvEscape).joined(separator: ","))
         }
@@ -65,8 +66,9 @@ enum ExportService {
         let lightFill = UIColor(white: 0.97, alpha: 1)
 
         let total = sorted.reduce(0) { $0 + $1.amount }
-        let unreimbursed = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
-        let reimbursed = sorted.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount }
+        let unreimbursed = sorted.filter { $0.status == .pending }.reduce(0) { $0 + $1.amount }
+        let submitted = sorted.filter { $0.status == .submitted }.reduce(0) { $0 + $1.amount }
+        let reimbursed = sorted.filter { $0.status == .reimbursed }.reduce(0) { $0 + $1.amount }
         let categoryTotals: [(category: String, total: Double, count: Int)] =
             Dictionary(grouping: sorted, by: \.category)
                 .map { category, items in
@@ -216,7 +218,7 @@ enum ExportService {
                          in: CGRect(x: margin + 20, y: y + 80, width: 330, height: 18),
                          font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
             }
-            drawText("待报销 \(unreimbursed.currencyText) · 已报销 \(reimbursed.currencyText)",
+            drawText("待报销 \(unreimbursed.currencyText) · 已提交 \(submitted.currencyText) · 已报销 \(reimbursed.currencyText)",
                      in: CGRect(x: margin + 20, y: y + 104, width: 330, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
 
@@ -315,13 +317,15 @@ enum ExportService {
                     color: teal
                 ) + 7
                 _ = drawPill(
-                    text: expense.isReimbursed ? "已报销" : "未报销",
+                    text: expense.status.title,
                     x: pillX, y: y + 39,
-                    fill: expense.isReimbursed
-                        ? UIColor(white: 0.90, alpha: 1)
-                        : UIColor(white: 0.96, alpha: 1),
-                    color: expense.isReimbursed
-                        ? UIColor(white: 0.15, alpha: 1)
+                    fill: expense.status == .reimbursed
+                        ? UIColor(white: 0.88, alpha: 1)
+                        : (expense.status == .submitted
+                            ? UIColor(white: 0.93, alpha: 1)
+                            : UIColor(white: 0.96, alpha: 1)),
+                    color: expense.status == .reimbursed
+                        ? UIColor(white: 0.12, alpha: 1)
                         : UIColor(white: 0.30, alpha: 1)
                 )
 
@@ -367,8 +371,8 @@ enum ExportService {
             UIBezierPath(roundedRect: totalRect, cornerRadius: 14).stroke()
             drawText("合计（\(sorted.count) 条）", in: CGRect(x: margin + 16, y: y + 10, width: 220, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: secondary)
-            drawText("待报销 \(unreimbursed.currencyText)    已报销 \(reimbursed.currencyText)",
-                     in: CGRect(x: margin + 16, y: y + 32, width: 330, height: 18),
+            drawText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
+                     in: CGRect(x: margin + 16, y: y + 32, width: 360, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: ink)
             drawText("合计大写：\(total.chineseUppercaseAmountText)",
                      in: CGRect(x: margin + 16, y: y + 54, width: contentWidth - 32, height: 18),
@@ -407,7 +411,7 @@ enum ExportService {
                              in: CGRect(x: pageRect.width - margin - 170, y: y, width: 170, height: 26),
                              font: UIFont.boldSystemFont(ofSize: 18), color: teal, alignment: .right)
                     y += 30
-                    drawText("\(expense.category) · \(expense.date.expenseDateTimeText) · \(expense.isReimbursed ? "已报销" : "未报销")",
+                    drawText("\(expense.category) · \(expense.date.expenseDateTimeText) · \(expense.status.title)",
                              in: CGRect(x: margin, y: y, width: contentWidth, height: 17),
                              font: UIFont.systemFont(ofSize: 11), color: secondary)
                     y += 20
@@ -637,9 +641,9 @@ enum ExportService {
     /// the whole list always fits on one sheet for printing.
     /// Each card shows thumbnail, title, amount, category, date/time and
     /// note; the left accent bar marks status in grayscale for
-    /// black-and-white printing (dark = 已报销, light = 未报销).
-    /// Header carries the total, footer the
-    /// 待报销/已报销 split and signature lines.
+    /// black-and-white printing (dark = 已报销, mid = 已提交,
+    /// light = 未报销). Header carries the total, footer the
+    /// 待报销/已提交/已报销 split and signature lines.
     static func makeOnePagePDF(expenses: [Expense], store: ExpenseStore, title: String = "报销明细表", scope: String = "") throws -> URL {
         let title = sanitizedTitle(title)
         let sorted: [Expense] = expenses.sorted { $0.date < $1.date }
@@ -665,12 +669,14 @@ enum ExportService {
         let ink = UIColor(white: 0.05, alpha: 1)
         let secondary = UIColor(white: 0.35, alpha: 1)
         let cardBorder = UIColor(white: 0.72, alpha: 1)
-        let doneGreen = UIColor(white: 0.15, alpha: 1)
-        let pendingOrange = UIColor(white: 0.30, alpha: 1)
+        let doneGreen = UIColor(white: 0.12, alpha: 1)
+        let submittedGray = UIColor(white: 0.42, alpha: 1)
+        let pendingOrange = UIColor(white: 0.68, alpha: 1)
 
         let total: Double = sorted.reduce(0) { $0 + $1.amount }
-        let unreimbursed: Double = sorted.filter { !$0.isReimbursed }.reduce(0) { $0 + $1.amount }
-        let reimbursed: Double = sorted.filter { $0.isReimbursed }.reduce(0) { $0 + $1.amount }
+        let unreimbursed: Double = sorted.filter { $0.status == .pending }.reduce(0) { $0 + $1.amount }
+        let submitted: Double = sorted.filter { $0.status == .submitted }.reduce(0) { $0 + $1.amount }
+        let reimbursed: Double = sorted.filter { $0.status == .reimbursed }.reduce(0) { $0 + $1.amount }
 
         // Compact date (no year) only when the text column is narrow and
         // all records fall in one year, so the year is never ambiguous.
@@ -788,7 +794,9 @@ enum ExportService {
                 // Status accent bar on the left edge.
                 let barInset: CGFloat = layout.cellHeight >= 40 ? 8 : 5
                 let barRect = CGRect(x: rect.minX, y: rect.minY + barInset, width: 3.5, height: rect.height - barInset * 2)
-                let barColor: UIColor = expense.isReimbursed ? doneGreen : pendingOrange
+                let barColor: UIColor = expense.status == .reimbursed
+                    ? doneGreen
+                    : (expense.status == .submitted ? submittedGray : pendingOrange)
                 barColor.setFill()
                 UIBezierPath(roundedRect: barRect, cornerRadius: 1.75).fill()
 
@@ -804,7 +812,7 @@ enum ExportService {
                 let noteText: String = expense.note.isEmpty ? "无备注" : expense.note
                 let noteColor: UIColor = expense.note.isEmpty ? secondary : ink
                 let dateText: String = dateFormatter.string(from: expense.date)
-                let statusText: String = expense.isReimbursed ? "已报销" : "未报销"
+                let statusText: String = expense.status.title
 
                 var lineY: CGFloat = rect.midY - layout.totalTextHeight / 2
                 func lineRect(_ line: Int, x: CGFloat, width: CGFloat) -> CGRect {
@@ -971,10 +979,10 @@ enum ExportService {
             divider.lineWidth = 1
             divider.stroke()
 
-            drawText("待报销 \(unreimbursed.currencyText)    已报销 \(reimbursed.currencyText)",
-                     in: CGRect(x: margin, y: footerTop + 7, width: 330, height: 17),
+            drawText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
+                     in: CGRect(x: margin, y: footerTop + 7, width: 360, height: 17),
                      font: UIFont.boldSystemFont(ofSize: 11.5), color: ink)
-            drawText("左侧竖条：深色已报销 · 浅色未报销",
+            drawText("左侧竖条：深色已报销 · 中灰已提交 · 浅灰未报销",
                      in: CGRect(x: pageRect.width - margin - 230, y: footerTop + 9, width: 230, height: 14),
                      font: UIFont.systemFont(ofSize: 8.5), color: secondary, alignment: .right)
             drawText("合计大写：\(total.chineseUppercaseAmountText)",

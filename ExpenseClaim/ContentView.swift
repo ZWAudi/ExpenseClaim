@@ -15,7 +15,7 @@ struct ContentView: View {
     @AppStorage("exportTitle") private var exportTitle = "报销明细表"
     @State private var showingTitleEditor = false
     @State private var showingStatistics = false
-    @State private var showingBatchConfirm = false
+    @State private var batchTarget: ExpenseStatus?
     @State private var draftTitle = ""
     @State private var editingExpense: Expense?
     @State private var copyingExpense: Expense?
@@ -39,8 +39,9 @@ struct ContentView: View {
             .filter { expense in
                 switch filter {
                 case .all: return true
-                case .unreimbursed: return !expense.isReimbursed
-                case .reimbursed: return expense.isReimbursed
+                case .unreimbursed: return expense.status == .pending
+                case .submitted: return expense.status == .submitted
+                case .reimbursed: return expense.status == .reimbursed
                 }
             }
             .filter { monthKey == "all" || $0.date.expenseMonthKey == monthKey }
@@ -87,8 +88,20 @@ struct ContentView: View {
     }
 
     private var backupIsStale: Bool {
-        guard lastBackupAt > 0, !store.expenses.isEmpty else { return false }
-        return Date().timeIntervalSince1970 - lastBackupAt > 14 * 24 * 60 * 60
+        guard !store.expenses.isEmpty else { return false }
+        if lastBackupAt > 0 {
+            return Date().timeIntervalSince1970 - lastBackupAt > 14 * 24 * 60 * 60
+        }
+        // Never backed up: remind once the oldest record is a week old,
+        // instead of never reminding the people most at risk.
+        guard let oldest = store.expenses.map(\.createdAt).min() else { return false }
+        return Date().timeIntervalSince(oldest) > 7 * 24 * 60 * 60
+    }
+
+    private var backupBannerText: String {
+        lastBackupAt > 0
+            ? "已经两周多没备份了，数据只存在手机里，点这里备份一次"
+            : "还没备份过，数据只存在手机里，换手机或重装就会丢，点这里备份一次"
     }
 
     private var lastBackupText: String {
@@ -118,7 +131,7 @@ struct ContentView: View {
                         Button { exportBackup() } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "externaldrive.badge.exclamationmark")
-                                Text("已经两周多没备份了，数据只存在手机里，点这里备份一次")
+                                Text(backupBannerText)
                                     .font(.caption.weight(.medium))
                                     .multilineTextAlignment(.leading)
                                 Spacer(minLength: 0)
@@ -198,16 +211,25 @@ struct ContentView: View {
             .sheet(isPresented: $showingStatistics) {
                 StatisticsView(store: store)
             }
-            .alert("全部标为已报销？", isPresented: $showingBatchConfirm) {
-                Button("标为已报销") {
-                    withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
-                        store.markReimbursed(ids: Set(filteredExpenses.map(\.id)))
+            .alert(
+                "全部标为\(batchTarget?.title ?? "")？",
+                isPresented: Binding(
+                    get: { batchTarget != nil },
+                    set: { if !$0 { batchTarget = nil } }
+                )
+            ) {
+                Button("标为\(batchTarget?.title ?? "")") {
+                    if let target = batchTarget {
+                        withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
+                            store.setStatus(target, ids: Set(filteredExpenses.map(\.id)))
+                        }
+                        Haptics.success()
                     }
-                    Haptics.success()
+                    batchTarget = nil
                 }
-                Button("取消", role: .cancel) {}
+                Button("取消", role: .cancel) { batchTarget = nil }
             } message: {
-                Text("当前筛选的 \(filteredExpenses.count) 条记录将全部标为已报销。")
+                Text("当前筛选的 \(filteredExpenses.count) 条记录将全部标为\(batchTarget?.title ?? "")。")
             }
             .confirmationDialog(
                 "有 \(missingAttachmentExpenses.count) 条记录没有凭证附件",
@@ -295,10 +317,14 @@ struct ContentView: View {
             Button { showingStatistics = true } label: {
                 Label("查看统计", systemImage: "chart.bar.fill")
             }
-            Button { showingBatchConfirm = true } label: {
+            Button { batchTarget = .submitted } label: {
+                Label("当前筛选全部标为已提交", systemImage: "paperplane.fill")
+            }
+            .disabled(!filteredExpenses.contains { $0.status == .pending })
+            Button { batchTarget = .reimbursed } label: {
                 Label("当前筛选全部标为已报销", systemImage: "checkmark.circle.fill")
             }
-            .disabled(filteredExpenses.allSatisfy { $0.isReimbursed })
+            .disabled(filteredExpenses.allSatisfy { $0.status == .reimbursed })
             Button { exportBackup() } label: {
                 Label("备份全部数据（含附件）\(lastBackupText)", systemImage: "externaldrive.badge.plus")
             }
@@ -312,11 +338,6 @@ struct ContentView: View {
                 showingTitleEditor = true
             } label: {
                 Label("修改导出标题（当前：\(exportTitle)）", systemImage: "textformat")
-            }
-            Picker("排序", selection: $sortOrder) {
-                ForEach(ExpenseSort.allCases) { item in
-                    Text(item.title).tag(item)
-                }
             }
         }
     }
@@ -355,8 +376,8 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 summaryPill(title: "待报销", value: store.unreimbursedAmount.currencyText)
+                summaryPill(title: "已提交", value: store.submittedAmount.currencyText)
                 summaryPill(title: "已报销", value: store.reimbursedAmount.currencyText)
-                summaryPill(title: "当前记录", value: "\(filteredExpenses.count) 条")
             }
 
             if !categoryTotals.isEmpty {
@@ -415,7 +436,7 @@ struct ContentView: View {
     }
 
     private var filterBar: some View {
-        HStack(spacing: 10) {
+        VStack(spacing: 9) {
             Picker("筛选", selection: $filter) {
                 ForEach(ExpenseFilter.allCases) { item in
                     Text(item.title).tag(item)
@@ -426,22 +447,49 @@ struct ContentView: View {
                 Haptics.light()
             }
 
-            Menu {
-                Picker("月份", selection: $monthKey) {
-                    ForEach(monthOptions, id: \.key) { option in
-                        Text(option.title).tag(option.key)
+            HStack(spacing: 10) {
+                Menu {
+                    Picker("月份", selection: $monthKey) {
+                        ForEach(monthOptions, id: \.key) { option in
+                            Text(option.title).tag(option.key)
+                        }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "calendar")
+                        Text(monthOptions.first { $0.key == monthKey }?.title ?? "月份")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "calendar")
-                    Text(monthOptions.first { $0.key == monthKey }?.title ?? "月份")
-                        .lineLimit(1)
+
+                Spacer()
+
+                Text("当前 \(filteredExpenses.count) 条")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Menu {
+                    Picker("排序", selection: $sortOrder) {
+                        ForEach(ExpenseSort.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                        Text("排序")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                 }
-                .font(.subheadline.weight(.medium))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
             }
         }
         .padding(.horizontal, 16)
@@ -511,16 +559,18 @@ struct ContentView: View {
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     Button {
                         withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
-                            store.toggleReimbursed(expense)
+                            store.advanceStatus(expense)
                         }
                         Haptics.success()
                     } label: {
                         Label(
-                            expense.isReimbursed ? "未报销" : "已报销",
-                            systemImage: expense.isReimbursed ? "arrow.uturn.backward" : "checkmark.circle.fill"
+                            expense.status.next.title,
+                            systemImage: expense.status == .reimbursed
+                                ? "arrow.uturn.backward"
+                                : (expense.status == .pending ? "paperplane.fill" : "checkmark.circle.fill")
                         )
                     }
-                    .tint(.teal)
+                    .tint(expense.status == .pending ? .blue : .teal)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button(role: .destructive) {
@@ -528,16 +578,6 @@ struct ContentView: View {
                     } label: {
                         Label("删除", systemImage: "trash")
                     }
-                    Button {
-                        store.toggleReimbursed(expense)
-                        Haptics.success()
-                    } label: {
-                        Label(
-                            expense.isReimbursed ? "未报销" : "已报销",
-                            systemImage: expense.isReimbursed ? "arrow.uturn.backward" : "checkmark.circle"
-                        )
-                    }
-                    .tint(.green)
                 }
                 .contextMenu {
                     Button {
@@ -545,10 +585,15 @@ struct ContentView: View {
                     } label: {
                         Label("复制一条（常报的打车、餐费）", systemImage: "doc.on.doc")
                     }
-                    Button {
-                        store.toggleReimbursed(expense)
-                    } label: {
-                        Label(expense.isReimbursed ? "标为未报销" : "标为已报销", systemImage: "checkmark.circle")
+                    ForEach(ExpenseStatus.allCases) { status in
+                        if status != expense.status {
+                            Button {
+                                store.setStatus(status, for: expense)
+                                Haptics.success()
+                            } label: {
+                                Label("标为\(status.title)", systemImage: "checkmark.circle")
+                            }
+                        }
                     }
                     Button(role: .destructive) {
                         deleteWithUndo(expense)
@@ -745,6 +790,7 @@ private struct AppBackground: View {
 private enum ExpenseFilter: String, CaseIterable, Identifiable {
     case all
     case unreimbursed
+    case submitted
     case reimbursed
 
     var id: String { rawValue }
@@ -753,6 +799,7 @@ private enum ExpenseFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "全部"
         case .unreimbursed: return "未报销"
+        case .submitted: return "已提交"
         case .reimbursed: return "已报销"
         }
     }
@@ -761,6 +808,7 @@ private enum ExpenseFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "全部合计"
         case .unreimbursed: return "待报销合计"
+        case .submitted: return "已提交合计"
         case .reimbursed: return "已报销合计"
         }
     }
@@ -857,13 +905,21 @@ private struct ExpenseRow: View {
         .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
+    private var statusColor: Color {
+        switch expense.status {
+        case .pending: return .orange
+        case .submitted: return .blue
+        case .reimbursed: return .green
+        }
+    }
+
     private var statusPill: some View {
-        Text(expense.isReimbursed ? "已报销" : "未报销")
+        Text(expense.status.title)
             .font(.caption2.weight(.bold))
-            .foregroundStyle(expense.isReimbursed ? .green : .orange)
+            .foregroundStyle(statusColor)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background((expense.isReimbursed ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+            .background(statusColor.opacity(0.14), in: Capsule())
     }
 
     @ViewBuilder
@@ -921,7 +977,7 @@ private struct ExpenseEditorView: View {
     @State private var date: Date
     @State private var category: String
     @State private var note: String
-    @State private var isReimbursed: Bool
+    @State private var status: ExpenseStatus
     @State private var attachments: [PendingAttachment]
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var showingFileImporter = false
@@ -946,7 +1002,7 @@ private struct ExpenseEditorView: View {
         let initialDate = expense?.date ?? Date()
         let initialCategory = source?.category ?? "餐饮"
         let initialNote = source?.note ?? ""
-        let initialReimbursed = expense?.isReimbursed ?? false
+        let initialStatus = expense?.status ?? .pending
         let initialAttachments = (expense?.attachments ?? []).map {
             PendingAttachment(existing: $0, data: nil, originalName: $0.originalName, kind: $0.kind)
         }
@@ -955,29 +1011,29 @@ private struct ExpenseEditorView: View {
         _date = State(initialValue: initialDate)
         _category = State(initialValue: initialCategory)
         _note = State(initialValue: initialNote)
-        _isReimbursed = State(initialValue: initialReimbursed)
+        _status = State(initialValue: initialStatus)
         _attachments = State(initialValue: initialAttachments)
         initialSnapshot = Self.snapshot(
             title: initialTitle, amountText: initialAmount, date: initialDate,
             category: initialCategory, note: initialNote,
-            isReimbursed: initialReimbursed,
+            status: initialStatus,
             attachmentIDs: initialAttachments.map { $0.id.uuidString }
         )
     }
 
     private static func snapshot(
         title: String, amountText: String, date: Date, category: String,
-        note: String, isReimbursed: Bool, attachmentIDs: [String]
+        note: String, status: ExpenseStatus, attachmentIDs: [String]
     ) -> String {
         [title, amountText, String(date.timeIntervalSince1970), category, note,
-         String(isReimbursed), attachmentIDs.joined(separator: ",")]
+         status.rawValue, attachmentIDs.joined(separator: ",")]
             .joined(separator: "|")
     }
 
     private var hasUnsavedChanges: Bool {
         Self.snapshot(
             title: title, amountText: amountText, date: date, category: category,
-            note: note, isReimbursed: isReimbursed,
+            note: note, status: status,
             attachmentIDs: attachments.map { $0.id.uuidString }
         ) != initialSnapshot
     }
@@ -1036,12 +1092,17 @@ private struct ExpenseEditorView: View {
                     TextField("事项，例如：打车、午餐、酒店", text: $title)
                     categoryChips
                     DatePicker("日期和时间", selection: $date, displayedComponents: [.date, .hourAndMinute])
-                    Toggle("已报销", isOn: $isReimbursed)
+                    Picker("状态", selection: $status) {
+                        ForEach(ExpenseStatus.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
                 }
 
                 Section("付款截图 / 发票附件") {
                     if attachments.isEmpty {
-                        Text("还没有附件，导入后会自动尝试识别金额")
+                        Text("还没有附件，导入截图或 PDF 发票后会自动尝试识别金额")
                             .foregroundStyle(.secondary)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 12)], spacing: 12) {
@@ -1239,6 +1300,7 @@ private struct ExpenseEditorView: View {
         switch result {
         case .success(let urls):
             var imageDatas: [Data] = []
+            var pdfDatas: [Data] = []
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer {
@@ -1250,6 +1312,8 @@ private struct ExpenseEditorView: View {
                 let kind: AttachmentKind = url.pathExtension.lowercased() == "pdf" ? .pdf : .image
                 if kind == .image {
                     imageDatas.append(data)
+                } else {
+                    pdfDatas.append(data)
                 }
                 attachments.append(PendingAttachment(
                     existing: nil,
@@ -1258,17 +1322,32 @@ private struct ExpenseEditorView: View {
                     kind: kind
                 ))
             }
-            if !imageDatas.isEmpty {
-                Task { await recognizeAmounts(from: imageDatas) }
+            if !imageDatas.isEmpty || !pdfDatas.isEmpty {
+                Task { await recognizeAmounts(from: imageDatas, pdfDatas: pdfDatas) }
             }
         case .failure(let error):
             alertMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 
-    private func recognizeAmounts(from datas: [Data]) async {
+    private func recognizeAmounts(from datas: [Data], pdfDatas: [Data] = []) async {
         await MainActor.run { isRecognizing = true }
         var merged: [AmountCandidate] = []
+        // Electronic invoices are usually PDFs with a text layer, so
+        // their 价税合计 can be read directly without OCR.
+        for pdfData in pdfDatas {
+            guard let document = PDFDocument(data: pdfData) else { continue }
+            var lines: [String] = []
+            for pageIndex in 0..<document.pageCount {
+                if let text = document.page(at: pageIndex)?.string {
+                    lines.append(contentsOf: text.components(separatedBy: .newlines))
+                }
+            }
+            for candidate in AmountRecognizer.parseAmounts(from: lines)
+            where !merged.contains(where: { $0.amount == candidate.amount }) {
+                merged.append(candidate)
+            }
+        }
         for data in datas {
             let candidates = await AmountRecognizer.recognizeAmounts(in: data)
             for candidate in candidates where !merged.contains(where: { $0.amount == candidate.amount }) {
@@ -1349,7 +1428,7 @@ private struct ExpenseEditorView: View {
             }
 
             let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let savedExpense = Expense(
+            var savedExpense = Expense(
                 id: expense?.id ?? UUID(),
                 title: trimmedTitle.isEmpty ? category : trimmedTitle,
                 amount: (amount * 100).rounded() / 100,
@@ -1357,9 +1436,10 @@ private struct ExpenseEditorView: View {
                 category: category,
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
                 attachments: savedAttachments,
-                isReimbursed: isReimbursed,
+                isReimbursed: status == .reimbursed,
                 createdAt: expense?.createdAt ?? Date()
             )
+            savedExpense.status = status
 
             if expense == nil {
                 store.add(savedExpense)
@@ -1569,6 +1649,9 @@ private struct StatisticsView: View {
                 Text("报销进度")
                     .font(.headline)
                 Text("已报销 \(store.reimbursedAmount.currencyText)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text("已提交 \(store.submittedAmount.currencyText)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text("待报销 \(store.unreimbursedAmount.currencyText)")
