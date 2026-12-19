@@ -15,6 +15,7 @@ struct ContentView: View {
     @AppStorage("exportTitle") private var exportTitle = "报销明细表"
     @State private var showingTitleEditor = false
     @State private var showingStatistics = false
+    @State private var showingAbout = false
     @State private var batchTarget: ExpenseStatus?
     @State private var draftTitle = ""
     @State private var editingExpense: Expense?
@@ -211,6 +212,9 @@ struct ContentView: View {
             .sheet(isPresented: $showingStatistics) {
                 StatisticsView(store: store)
             }
+            .sheet(isPresented: $showingAbout) {
+                AboutView()
+            }
             .alert(
                 "全部标为\(batchTarget?.title ?? "")？",
                 isPresented: Binding(
@@ -316,6 +320,9 @@ struct ContentView: View {
             Divider()
             Button { showingStatistics = true } label: {
                 Label("查看统计", systemImage: "chart.bar.fill")
+            }
+            Button { showingAbout = true } label: {
+                Label("关于报销记账", systemImage: "info.circle.fill")
             }
             Button { batchTarget = .submitted } label: {
                 Label("当前筛选全部标为已提交", systemImage: "paperplane.fill")
@@ -1343,7 +1350,24 @@ private struct ExpenseEditorView: View {
                     lines.append(contentsOf: text.components(separatedBy: .newlines))
                 }
             }
-            for candidate in AmountRecognizer.parseAmounts(from: lines)
+            var candidates = AmountRecognizer.parseAmounts(from: lines)
+            if candidates.isEmpty {
+                // Scanned / photo PDFs have no text layer, so render the
+                // first pages and OCR them like a screenshot instead of
+                // giving up on the amount.
+                for pageIndex in 0..<min(document.pageCount, 3) {
+                    guard let page = document.page(at: pageIndex) else { continue }
+                    let bounds = page.bounds(for: .cropBox)
+                    guard bounds.width > 0, bounds.height > 0 else { continue }
+                    let scale = 1600 / bounds.width
+                    let size = CGSize(width: 1600, height: bounds.height * scale)
+                    let image = page.thumbnail(of: size, for: .cropBox)
+                    guard let imageData = image.pngData() else { continue }
+                    candidates = await AmountRecognizer.recognizeAmounts(in: imageData)
+                    if !candidates.isEmpty { break }
+                }
+            }
+            for candidate in candidates
             where !merged.contains(where: { $0.amount == candidate.amount }) {
                 merged.append(candidate)
             }
@@ -1756,5 +1780,122 @@ private struct PressableButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .animation(.spring(response: 0.32, dampingFraction: 0.62), value: configuration.isPressed)
+    }
+}
+
+
+// MARK: - About
+
+/// Version, feature introduction and usage tips.
+private struct AboutView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var appeared = false
+
+    private var versionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
+        return "版本 \(version)（构建 \(build)）"
+    }
+
+    private let features: [(icon: String, title: String, detail: String)] = [
+        ("camera.viewfinder", "导入即识别金额", "付款截图、发票照片、PDF 电子发票（含扫描版）导入后自动识别价税合计/实付金额，点一下候选金额即可填入。"),
+        ("arrow.triangle.2.circlepath", "三档报销状态", "未报销 → 已提交 → 已报销。打印交单后标为已提交，到账后标为已报销，避免同一批重复报销。右滑记录即可推进状态。"),
+        ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
+        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证记录；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去。"),
+        ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：报销进度、近 6 个月趋势、类别汇总。"),
+        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。"),
+        ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    header
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(Array(features.enumerated()), id: \.offset) { index, feature in
+                            featureRow(feature)
+                                .opacity(appeared ? 1 : 0)
+                                .offset(y: appeared ? 0 : 14)
+                                .animation(
+                                    .spring(response: 0.6, dampingFraction: 0.85).delay(Double(index) * 0.06),
+                                    value: appeared
+                                )
+                        }
+                    }
+                    .padding(18)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                    Text("数据只保存在本机，不联网、不上传。换手机或重装前请先备份。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+                .padding(16)
+            }
+            .background(AppBackground())
+            .navigationTitle("关于")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                withAnimation(.spring(response: 0.7, dampingFraction: 0.85)) {
+                    appeared = true
+                }
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "receipt.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.white)
+                .frame(width: 84, height: 84)
+                .background(
+                    LinearGradient(
+                        colors: [Color(red: 0.02, green: 0.36, blue: 0.38), Color(red: 0.05, green: 0.62, blue: 0.55)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                )
+                .shadow(color: .teal.opacity(0.3), radius: 14, y: 7)
+                .scaleEffect(appeared ? 1 : 0.85)
+            Text("报销记账")
+                .font(.title2.weight(.bold))
+            Text(versionText)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.teal)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.teal.opacity(0.12), in: Capsule())
+            Text("记账、附凭证、导出打印，一气呵成。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.top, 8)
+    }
+
+    private func featureRow(_ feature: (icon: String, title: String, detail: String)) -> some View {
+        HStack(alignment: .top, spacing: 13) {
+            Image(systemName: feature.icon)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.teal)
+                .frame(width: 38, height: 38)
+                .background(Color.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(feature.title)
+                    .font(.subheadline.weight(.semibold))
+                Text(feature.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

@@ -365,14 +365,28 @@ enum AmountRecognizer {
 
     static func parseAmounts(from lines: [String]) -> [AmountCandidate] {
         var scored: [(amount: Double, score: Int)] = []
-        let keywords = ["价税合计", "小写", "实付", "付款", "支付", "金额", "合计", "总计", "应付", "消费", "¥", "￥", "CNY", "RMB"]
+        // Tiered keywords: the amount actually payable must outrank any
+        // other ¥ figure on the page (tax, balance, list price), because
+        // ties are broken by size and those are often larger.
+        let strongKeywords = ["价税合计", "小写", "实付", "实付款", "应付", "合计", "总计"]
+        let mediumKeywords = ["付款", "支付", "金额", "消费", "CNY", "RMB"]
+        // Never a payable amount, even when shown with a ¥ sign.
+        let hardExcluded = ["余额", "可用额度", "订单号", "交易号", "流水号", "卡号", "手机号", "发票号码", "发票代码", "纳税人识别号", "校验码"]
 
         for line in lines {
             let normalized = line
                 .replacingOccurrences(of: "，", with: ",")
                 .replacingOccurrences(of: "．", with: ".")
-            let hasKeyword = keywords.contains { normalized.contains($0) }
-            let isExcludedContext = ["订单号", "交易号", "流水号", "卡号", "手机号", "电话", "时间", "日期", "发票号码", "发票代码", "纳税人识别号", "校验码", "税率"].contains { normalized.contains($0) }
+            if hardExcluded.contains(where: { normalized.contains($0) }) { continue }
+            let keywordScore: Int
+            if strongKeywords.contains(where: { normalized.contains($0) }) {
+                keywordScore = 100
+            } else if mediumKeywords.contains(where: { normalized.contains($0) }) {
+                keywordScore = 60
+            } else {
+                keywordScore = 0
+            }
+            let isExcludedContext = ["电话", "时间", "日期", "税率"].contains { normalized.contains($0) }
                 && !normalized.contains("¥") && !normalized.contains("￥")
             if isExcludedContext { continue }
 
@@ -386,7 +400,7 @@ enum AmountRecognizer {
                 guard let amount = Double(text), amount > 0, amount < 1_000_000 else { continue }
                 // Skip likely years / dates / times / phone fragments.
                 if amount >= 2000, amount <= 2100, !text.contains(".") { continue }
-                var score = hasKeyword ? 100 : 0
+                var score = keywordScore
                 if text.contains(".") { score += 20 }
                 if normalized.contains("¥") || normalized.contains("￥") { score += 30 }
                 scored.append((amount, score))
