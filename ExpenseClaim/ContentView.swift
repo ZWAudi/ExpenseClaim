@@ -1598,9 +1598,52 @@ private struct StatisticsView: View {
     @ObservedObject var store: ExpenseStore
     @Environment(\.dismiss) private var dismiss
     @State private var appeared = false
+    /// 0 means all years; otherwise a calendar year such as 2026.
+    /// Defaults to the current year, or to the most recent year with
+    /// records when the current year has none yet (e.g. early January),
+    /// so year-end figures never mix two years together.
+    @State private var selectedYear: Int
+
+    init(store: ExpenseStore) {
+        self.store = store
+        let calendar = Calendar.current
+        let currentYear = calendar.component(.year, from: Date())
+        let yearsWithRecords = Set(store.expenses.map { calendar.component(.year, from: $0.date) })
+        let initialYear = yearsWithRecords.contains(currentYear)
+            ? currentYear
+            : (yearsWithRecords.max() ?? currentYear)
+        _selectedYear = State(initialValue: initialYear)
+    }
+
+    private var yearOptions: [Int] {
+        let calendar = Calendar.current
+        var years = Set(store.expenses.map { calendar.component(.year, from: $0.date) })
+        years.insert(calendar.component(.year, from: Date()))
+        return years.sorted(by: >)
+    }
+
+    private var scopedExpenses: [Expense] {
+        guard selectedYear != 0 else { return store.expenses }
+        let calendar = Calendar.current
+        return store.expenses.filter { calendar.component(.year, from: $0.date) == selectedYear }
+    }
+
+    private func amount(for status: ExpenseStatus) -> Double {
+        scopedExpenses.filter { $0.status == status }.reduce(0) { $0 + $1.amount }
+    }
 
     private var monthlyTotals: [(label: String, total: Double)] {
         let calendar = Calendar.current
+        if selectedYear != 0 {
+            // A single year shows all twelve months, so the year-end
+            // picture is complete and no month is ambiguous.
+            return (1...12).map { month in
+                let total = scopedExpenses
+                    .filter { calendar.component(.month, from: $0.date) == month }
+                    .reduce(0) { $0 + $1.amount }
+                return ("\(month)月", total)
+            }
+        }
         let now = Date()
         return (0..<6).reversed().map { offset in
             let monthDate = calendar.date(byAdding: .month, value: -offset, to: now) ?? now
@@ -1610,28 +1653,48 @@ private struct StatisticsView: View {
                 .reduce(0) { $0 + $1.amount }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "zh_CN")
-            formatter.dateFormat = "M月"
+            formatter.dateFormat = "yy年M月"
             return (formatter.string(from: monthDate), total)
         }
     }
 
     private var categoryTotals: [(category: String, total: Double, count: Int)] {
-        Dictionary(grouping: store.expenses, by: \.category)
+        Dictionary(grouping: scopedExpenses, by: \.category)
             .map { category, items in
                 (category: category, total: items.reduce(0) { $0 + $1.amount }, count: items.count)
             }
             .sorted { $0.total > $1.total }
     }
 
-    private var totalAmount: Double { store.expenses.reduce(0) { $0 + $1.amount } }
+    private var totalAmount: Double { scopedExpenses.reduce(0) { $0 + $1.amount } }
     private var reimbursedRate: Double {
-        totalAmount > 0 ? store.reimbursedAmount / totalAmount : 0
+        totalAmount > 0 ? amount(for: .reimbursed) / totalAmount : 0
+    }
+
+    private var yearPicker: some View {
+        Picker("年份", selection: $selectedYear) {
+            ForEach(yearOptions, id: \.self) { year in
+                Text("\(String(year))年").tag(year)
+            }
+            Text("全部").tag(0)
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: selectedYear) { _, _ in
+            Haptics.light()
+            withAnimation(.spring(response: 0.6, dampingFraction: 0.85)) {
+                appeared = false
+            }
+            withAnimation(.spring(response: 0.8, dampingFraction: 0.85).delay(0.05)) {
+                appeared = true
+            }
+        }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    yearPicker
                     progressCard
                     monthlyCard
                     categoryCard
@@ -1672,16 +1735,16 @@ private struct StatisticsView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("报销进度")
                     .font(.headline)
-                Text("已报销 \(store.reimbursedAmount.currencyText)")
+                Text("已报销 \(amount(for: .reimbursed).currencyText)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Text("已提交 \(store.submittedAmount.currencyText)")
+                Text("已提交 \(amount(for: .submitted).currencyText)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Text("待报销 \(store.unreimbursedAmount.currencyText)")
+                Text("待报销 \(amount(for: .pending).currencyText)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Text("共 \(store.expenses.count) 条 · 平均 \(store.expenses.isEmpty ? "¥0.00" : (totalAmount / Double(store.expenses.count)).currencyText)/条")
+                Text("共 \(scopedExpenses.count) 条 · 平均 \(scopedExpenses.isEmpty ? "¥0.00" : (totalAmount / Double(scopedExpenses.count)).currencyText)/条")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1694,9 +1757,9 @@ private struct StatisticsView: View {
     private var monthlyCard: some View {
         let maxTotal = max(monthlyTotals.map(\.total).max() ?? 0, 1)
         return VStack(alignment: .leading, spacing: 14) {
-            Text("近 6 个月")
+            Text(selectedYear == 0 ? "近 6 个月" : "\(String(selectedYear))年各月")
                 .font(.headline)
-            HStack(alignment: .bottom, spacing: 12) {
+            HStack(alignment: .bottom, spacing: selectedYear == 0 ? 12 : 5) {
                 ForEach(Array(monthlyTotals.enumerated()), id: \.offset) { index, item in
                     VStack(spacing: 7) {
                         Text(item.total > 0 ? item.total.amountText : "")
@@ -1736,7 +1799,7 @@ private struct StatisticsView: View {
             Text("类别汇总")
                 .font(.headline)
             if categoryTotals.isEmpty {
-                Text("还没有记录")
+                Text(selectedYear == 0 ? "还没有记录" : "这一年还没有记录")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
@@ -1802,7 +1865,7 @@ private struct AboutView: View {
         ("arrow.triangle.2.circlepath", "三档报销状态", "未报销 → 已提交 → 已报销。打印交单后标为已提交，到账后标为已报销，避免同一批重复报销。右滑记录即可推进状态。"),
         ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
         ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证记录；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去。"),
-        ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：报销进度、近 6 个月趋势、类别汇总。"),
+        ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：可按年份切换（或看全部），报销进度、各月金额、类别汇总都只算所选年份，年底对账不会把两年混在一起。"),
         ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。"),
         ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
     ]
