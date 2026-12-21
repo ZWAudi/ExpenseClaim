@@ -172,7 +172,14 @@ enum ExportService {
                 } else {
                     UIColor(white: 0.93, alpha: 1).setFill()
                     path.fill()
-                    let symbol = expense.attachments.isEmpty ? "无附件" : "PDF\n发票"
+                    let symbol: String
+                    if expense.attachments.isEmpty {
+                        symbol = "无附件"
+                    } else if expense.attachments.contains(where: { $0.kind == .pdf }) {
+                        symbol = "PDF\n发票"
+                    } else {
+                        symbol = "附件\n缺失"
+                    }
                     drawText(
                         symbol,
                         in: CGRect(x: rect.minX + 4, y: rect.midY - 18, width: rect.width - 8, height: 36),
@@ -758,12 +765,12 @@ enum ExportService {
                 } else {
                     UIColor(white: 0.93, alpha: 1).setFill()
                     path.fill()
-                    let isPDF: Bool = !expense.attachments.isEmpty
+                    let isPDF: Bool = expense.attachments.contains { $0.kind == .pdf }
                     let label: String
                     if rect.width >= 34 {
-                        label = isPDF ? "PDF\n发票" : "无附件"
+                        label = isPDF ? "PDF\n发票" : (expense.attachments.isEmpty ? "无附件" : "附件\n缺失")
                     } else {
-                        label = isPDF ? "PDF" : "无"
+                        label = isPDF ? "PDF" : (expense.attachments.isEmpty ? "无" : "缺")
                     }
                     let labelSize: CGFloat = max(CGFloat(7), min(CGFloat(11), rect.width * 0.28))
                     let labelFont: UIFont = UIFont.boldSystemFont(ofSize: labelSize)
@@ -1050,9 +1057,14 @@ enum ExportService {
 
 struct ActivityView: UIViewControllerRepresentable {
     let items: [Any]
+    var onComplete: ((Bool) -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, completed, _, _ in
+            onComplete?(completed)
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

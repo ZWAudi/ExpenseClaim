@@ -81,11 +81,23 @@ struct ContentView: View {
     /// Checked before exporting or printing so a claim is not sent in
     /// missing its vouchers and bounced back.
     private var missingAttachmentExpenses: [Expense] {
-        filteredExpenses.filter { $0.attachments.isEmpty }
+        filteredExpenses.filter { store.hasMissingVoucher($0) }
     }
 
     private var missingAttachmentTotal: Double {
         missingAttachmentExpenses.reduce(0) { $0 + $1.amount }
+    }
+
+    private var batchAlertMessage: String {
+        guard let target = batchTarget else { return "" }
+        let affected = filteredExpenses.filter {
+            ExpenseStore.isForwardTransition(from: $0.status, to: target)
+        }.count
+        let unaffected = filteredExpenses.count - affected
+        if unaffected > 0 {
+            return "当前筛选里有 \(affected) 条将标为\(target.title)；其余 \(unaffected) 条状态不变（已报销的不会被打回，避免重复报销）。"
+        }
+        return "当前筛选的 \(affected) 条记录将标为\(target.title)。"
     }
 
     private var backupIsStale: Bool {
@@ -128,6 +140,9 @@ struct ContentView: View {
 
                 VStack(spacing: 14) {
                     summaryCard
+                    if let loadWarning = store.loadWarning {
+                        loadWarningBanner(loadWarning)
+                    }
                     if backupIsStale {
                         Button { exportBackup() } label: {
                             HStack(spacing: 7) {
@@ -195,7 +210,14 @@ struct ContentView: View {
                 ExpenseEditorView(store: store, expense: nil, template: expense)
             }
             .sheet(item: $exportFile) { file in
-                ActivityView(items: [file.url])
+                ActivityView(items: [file.url]) { completed in
+                    // Only count it as backed up once the share actually
+                    // finishes; cancelling the sheet must not silence the
+                    // backup reminder.
+                    if completed && file.isBackup {
+                        lastBackupAt = Date().timeIntervalSince1970
+                    }
+                }
             }
             .fileImporter(
                 isPresented: $showingBackupImporter,
@@ -233,7 +255,7 @@ struct ContentView: View {
                 }
                 Button("取消", role: .cancel) { batchTarget = nil }
             } message: {
-                Text("当前筛选的 \(filteredExpenses.count) 条记录将全部标为\(batchTarget?.title ?? "")。")
+                Text(batchAlertMessage)
             }
             .confirmationDialog(
                 "有 \(missingAttachmentExpenses.count) 条记录没有凭证附件",
@@ -251,7 +273,7 @@ struct ContentView: View {
                 }
                 Button("先去补附件", role: .cancel) { pendingExport = nil }
             } message: {
-                Text("当前筛选里有 \(missingAttachmentExpenses.count) 条（共 \(missingAttachmentTotal.currencyText)）没附付款截图或发票，交上去可能被退回。列表里标「无凭证」的就是这几条。")
+                Text("当前筛选里有 \(missingAttachmentExpenses.count) 条（共 \(missingAttachmentTotal.currencyText)）没附付款截图或发票（或附件文件已丢失），交上去可能被退回。列表里标「无凭证」的就是这几条。")
             }
             .alert("导出标题", isPresented: $showingTitleEditor) {
                 TextField("例如：2026年12月差旅报销", text: $draftTitle)
@@ -423,6 +445,38 @@ struct ContentView: View {
             showingStatistics = true
         }
         .accessibilityHint("点按查看统计")
+    }
+
+    /// Data-file recovery notice: tapping backs up right away (when
+    /// there are records to back up), the x dismisses it.
+    private func loadWarningBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(text)
+                .font(.caption.weight(.medium))
+                .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            Button {
+                withAnimation { store.loadWarning = nil }
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.body)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提醒")
+        }
+        .foregroundStyle(.red)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
+            if !store.expenses.isEmpty {
+                exportBackup()
+            }
+        }
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     private func summaryPill(title: String, value: String) -> some View {
@@ -666,7 +720,11 @@ struct ContentView: View {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                store.deleteAttachmentFiles(for: expense)
+                // The record may have come back via backup restore within
+                // the undo window; never delete a live record's vouchers.
+                if !store.expenses.contains(where: { $0.id == expense.id }) {
+                    store.deleteAttachmentFiles(for: expense)
+                }
                 pendingDeletionTasks[expense.id] = nil
                 if recentlyDeleted?.id == expense.id {
                     withAnimation { recentlyDeleted = nil }
@@ -726,8 +784,7 @@ struct ContentView: View {
     private func exportBackup() {
         do {
             let url = try store.makeBackupFile(exportTitle: exportTitle)
-            lastBackupAt = Date().timeIntervalSince1970
-            exportFile = ExportFile(url: url)
+            exportFile = ExportFile(url: url, isBackup: true)
         } catch {
             alertMessage = "备份失败：\(error.localizedDescription)"
         }
@@ -850,6 +907,7 @@ private enum PendingExportAction {
 private struct ExportFile: Identifiable {
     let id = UUID()
     let url: URL
+    var isBackup: Bool = false
 }
 
 private struct ExpenseRow: View {
@@ -883,7 +941,7 @@ private struct ExpenseRow: View {
                         .lineLimit(2)
                 }
 
-                if expense.attachments.isEmpty {
+                if store.hasMissingVoucher(expense) {
                     Label("无凭证", systemImage: "exclamationmark.circle")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
@@ -1864,9 +1922,9 @@ private struct AboutView: View {
         ("camera.viewfinder", "导入即识别金额", "付款截图、发票照片、PDF 电子发票（含扫描版）导入后自动识别价税合计/实付金额，点一下候选金额即可填入。"),
         ("arrow.triangle.2.circlepath", "三档报销状态", "未报销 → 已提交 → 已报销。打印交单后标为已提交，到账后标为已报销，避免同一批重复报销。右滑记录即可推进状态。"),
         ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
-        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证记录；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去。"),
+        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去。"),
         ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：可按年份切换（或看全部），报销进度、各月金额、类别汇总都只算所选年份，年底对账不会把两年混在一起。"),
-        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。"),
+        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。"),
         ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
     ]
 

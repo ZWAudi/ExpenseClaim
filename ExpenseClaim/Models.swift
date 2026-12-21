@@ -89,6 +89,11 @@ struct Expense: Identifiable, Codable, Equatable {
 
 final class ExpenseStore: ObservableObject {
     @Published var expenses: [Expense] = []
+    /// Set when the main data file could not be read: either it was
+    /// recovered from the rolling backup, or saving is blocked until
+    /// the user restores from a backup. Shown on the home screen so
+    /// this never fails silently.
+    @Published var loadWarning: String?
 
     let fileManager = FileManager.default
     private let thumbnailCache = NSCache<NSString, UIImage>()
@@ -100,6 +105,12 @@ final class ExpenseStore: ObservableObject {
 
     private var dataURL: URL {
         documentsURL.appendingPathComponent("expenses.json")
+    }
+
+    /// Rolling copy of the previous good data file, written on every
+    /// save and used to recover if the main file is ever corrupted.
+    private var rollingBackupURL: URL {
+        documentsURL.appendingPathComponent("expenses-backup.json")
     }
 
     var attachmentsURL: URL {
@@ -162,13 +173,42 @@ final class ExpenseStore: ObservableObject {
     /// submitted, or mark it reimbursed once the money arrives).
     func setStatus(_ status: ExpenseStatus, ids: Set<UUID>) {
         var changed = false
-        for index in expenses.indices where ids.contains(expenses[index].id) && expenses[index].status != status {
+        for index in expenses.indices where ids.contains(expenses[index].id)
+            && Self.isForwardTransition(from: expenses[index].status, to: status) {
             expenses[index].status = status
             changed = true
         }
         if changed {
             save()
         }
+    }
+
+    /// Batch marking only moves records forward (未报销 -> 已提交 -> 已报销),
+    /// so marking a filtered batch as submitted can never knock an already
+    /// reimbursed record back into the pool to be claimed twice.
+    static func isForwardTransition(from current: ExpenseStatus, to target: ExpenseStatus) -> Bool {
+        switch (current, target) {
+        case (.pending, .submitted), (.pending, .reimbursed), (.submitted, .reimbursed):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True when the attachment entry exists but its file is gone or empty
+    /// (e.g. after restoring an incomplete backup), so exports do not
+    /// silently drop the voucher page.
+    func attachmentFileIsPresent(_ attachment: ExpenseAttachment) -> Bool {
+        let url = attachmentURL(for: attachment)
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber else {
+            return false
+        }
+        return size.intValue > 0
+    }
+
+    func hasMissingVoucher(_ expense: Expense) -> Bool {
+        expense.attachments.isEmpty || expense.attachments.contains { !attachmentFileIsPresent($0) }
     }
 
     func setStatus(_ status: ExpenseStatus, for expense: Expense) {
@@ -267,37 +307,75 @@ final class ExpenseStore: ObservableObject {
         thumbnailCache.removeAllObjects()
     }
 
-    private func load() {
-        guard fileManager.fileExists(atPath: dataURL.path) else { return }
-        guard let data = try? Data(contentsOf: dataURL) else {
-            loadFailed = true
-            return
-        }
+    private func decodeExpenses(from data: Data) -> [Expense]? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        do {
-            expenses = try decoder.decode([Expense].self, from: data)
-        } catch {
-            // Never silently overwrite a corrupt data file: keep a copy and
-            // block saving until the user reinstalls / data is recovered.
-            loadFailed = true
-            let backupURL = documentsURL.appendingPathComponent("expenses-corrupt-\(Date().expenseFileDateText).json")
-            try? data.write(to: backupURL, options: .atomic)
+        return try? decoder.decode([Expense].self, from: data)
+    }
+
+    private func load() {
+        let mainExists = fileManager.fileExists(atPath: dataURL.path)
+        if mainExists, let data = try? Data(contentsOf: dataURL),
+           let decoded = decodeExpenses(from: data) {
+            expenses = decoded
+            return
         }
+        // The main file is missing or unreadable. A fresh install has
+        // neither file, which is fine; but if a rolling backup exists,
+        // recover from it instead of showing an empty list. Previously
+        // the rolling backup was written on every save yet never read,
+        // so one corrupt main file meant an empty app whose new records
+        // silently failed to save.
+        guard let backupData = try? Data(contentsOf: rollingBackupURL),
+              let recovered = decodeExpenses(from: backupData) else {
+            if mainExists {
+                // Keep a copy of the corrupt file and block saving, so
+                // nothing overwrites what might still be recoverable.
+                loadFailed = true
+                if let data = try? Data(contentsOf: dataURL) {
+                    let corruptURL = documentsURL.appendingPathComponent("expenses-corrupt-\(Date().expenseFileDateText).json")
+                    try? data.write(to: corruptURL, options: .atomic)
+                }
+                loadWarning = "数据文件损坏，自动恢复失败。现在新增的记录无法保存，请先在左上角菜单「从备份恢复」。"
+            }
+            return
+        }
+        expenses = recovered
+        // Rewrite the main file from the recovered records directly,
+        // without going through save(), which would first copy the
+        // corrupt main file over the good rolling backup.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(recovered) {
+            try? data.write(to: dataURL, options: .atomic)
+        }
+        loadWarning = "数据文件异常，已自动从上一份备份恢复记录，可能少最近一次修改。建议点这里立即备份一次。"
     }
 
     func save() {
-        guard !loadFailed else { return }
+        guard !loadFailed else {
+            if loadWarning == nil {
+                loadWarning = "数据文件损坏，现在新增的记录无法保存，请先在左上角菜单「从备份恢复」。"
+            }
+            return
+        }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(expenses) else { return }
-        // Rolling backup of the previous good file.
-        if let previous = try? Data(contentsOf: dataURL) {
-            let backupURL = documentsURL.appendingPathComponent("expenses-backup.json")
-            try? previous.write(to: backupURL, options: .atomic)
+        // Rolling backup of the previous good file. Only copy it over
+        // when it still decodes, so a corrupt main file can never
+        // poison the backup that recovery depends on.
+        if let previous = try? Data(contentsOf: dataURL),
+           decodeExpenses(from: previous) != nil {
+            try? previous.write(to: rollingBackupURL, options: .atomic)
         }
-        try? data.write(to: dataURL, options: .atomic)
+        do {
+            try data.write(to: dataURL, options: .atomic)
+        } catch {
+            loadWarning = "记录保存失败：\(error.localizedDescription)。请先备份一次，避免数据丢失。"
+        }
     }
 
     private func cleanupOrphanAttachments() {
@@ -660,7 +738,14 @@ extension ExpenseStore {
                 added += 1
             }
         }
-        if added > 0 {
+        // A successful restore is also the way out of a corrupt-data
+        // state: clear the save block first, otherwise the restored
+        // records would vanish on the next launch.
+        if loadFailed {
+            loadFailed = false
+            loadWarning = nil
+            save()
+        } else if added > 0 {
             save()
         }
         // Count attachments whose files are still missing after the
