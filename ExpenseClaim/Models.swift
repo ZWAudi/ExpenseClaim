@@ -131,20 +131,35 @@ final class ExpenseStore: ObservableObject {
     var submittedAmount: Double { expenses.filter { $0.status == .submitted }.reduce(0) { $0 + $1.amount } }
     var reimbursedAmount: Double { expenses.filter { $0.status == .reimbursed }.reduce(0) { $0 + $1.amount } }
 
-    func add(_ expense: Expense) {
+    /// Returns false when the record could not be written to disk, so
+    /// the editor can stay open instead of pretending the save worked.
+    @discardableResult
+    func add(_ expense: Expense) -> Bool {
         expenses.append(expense)
-        save()
+        guard save() else {
+            expenses.removeAll { $0.id == expense.id }
+            return false
+        }
+        return true
     }
 
-    func update(_ expense: Expense) {
-        guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
-        let oldAttachments = expenses[index].attachments
+    @discardableResult
+    func update(_ expense: Expense) -> Bool {
+        guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return false }
+        let oldExpense = expenses[index]
         expenses[index] = expense
+        guard save() else {
+            // Roll back in memory too, and keep the removed vouchers:
+            // deleting their files before the save succeeded would lose
+            // them even though the old record is still the saved one.
+            expenses[index] = oldExpense
+            return false
+        }
         let keptIDs = Set(expense.attachments.map(\.id))
-        for attachment in oldAttachments where !keptIDs.contains(attachment.id) {
+        for attachment in oldExpense.attachments where !keptIDs.contains(attachment.id) {
             deleteAttachmentFile(attachment)
         }
-        save()
+        return true
     }
 
     func delete(_ expense: Expense) {
@@ -353,17 +368,21 @@ final class ExpenseStore: ObservableObject {
         loadWarning = "数据文件异常，已自动从上一份备份恢复记录，可能少最近一次修改。建议点这里立即备份一次。"
     }
 
-    func save() {
+    @discardableResult
+    func save() -> Bool {
         guard !loadFailed else {
             if loadWarning == nil {
                 loadWarning = "数据文件损坏，现在新增的记录无法保存，请先在左上角菜单「从备份恢复」。"
             }
-            return
+            return false
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(expenses) else { return }
+        guard let data = try? encoder.encode(expenses) else {
+            loadWarning = "记录保存失败，请先备份一次，避免数据丢失。"
+            return false
+        }
         // Rolling backup of the previous good file. Only copy it over
         // when it still decodes, so a corrupt main file can never
         // poison the backup that recovery depends on.
@@ -375,7 +394,12 @@ final class ExpenseStore: ObservableObject {
             try data.write(to: dataURL, options: .atomic)
         } catch {
             loadWarning = "记录保存失败：\(error.localizedDescription)。请先备份一次，避免数据丢失。"
+            return false
         }
+        if loadWarning?.hasPrefix("记录保存失败") == true {
+            loadWarning = nil
+        }
+        return true
     }
 
     private func cleanupOrphanAttachments() {
@@ -475,7 +499,9 @@ enum AmountRecognizer {
             for match in regex.matches(in: normalized, range: range) {
                 guard let matchRange = Range(match.range(at: 1), in: normalized) else { continue }
                 let text = String(normalized[matchRange]).replacingOccurrences(of: ",", with: "")
-                guard let amount = Double(text), amount > 0, amount < 1_000_000 else { continue }
+                // Construction invoices can pass ¥1,000,000; the old cap
+                // silently ignored those totals.
+                guard let amount = Double(text), amount > 0, amount < 100_000_000 else { continue }
                 // Skip likely years / dates / times / phone fragments.
                 if amount >= 2000, amount <= 2100, !text.contains(".") { continue }
                 var score = keywordScore
@@ -567,7 +593,9 @@ extension Double {
     /// Formal Chinese uppercase amount （大写金额）, as used on printed
     /// reimbursement forms, e.g. 1234.56 -> 壹仟贰佰叁拾肆元伍角陆分.
     var chineseUppercaseAmountText: String {
-        let cents = Int64((abs(self) * 100).rounded())
+        // Clamp so an absurd stored amount can never crash the
+        // conversion; real totals stay far below this.
+        let cents = Int64((min(abs(self), 99_999_999_999_999) * 100).rounded())
         let integer = cents / 100
         let fraction = cents % 100
         let jiao = fraction / 10

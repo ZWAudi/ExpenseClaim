@@ -1051,6 +1051,7 @@ private struct ExpenseEditorView: View {
     @State private var isRecognizing = false
     @State private var previewAttachment: PendingAttachment?
     @State private var isSaving = false
+    @State private var isLoadingPhotos = false
     @State private var duplicateMessage: String?
     @State private var showingDiscardConfirm = false
 
@@ -1178,6 +1179,15 @@ private struct ExpenseEditorView: View {
                         .padding(.vertical, 4)
                     }
 
+                    if isLoadingPhotos || !selectedPhotos.isEmpty {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在导入截图，导入完才能保存…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     PhotosPicker(selection: $selectedPhotos, maxSelectionCount: 10, matching: .images) {
                         Label("从相册导入截图", systemImage: "photo.on.rectangle.angled")
                     }
@@ -1219,7 +1229,7 @@ private struct ExpenseEditorView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
                         .bold()
-                        .disabled(isSaving)
+                        .disabled(isSaving || isLoadingPhotos || !selectedPhotos.isEmpty)
                 }
             }
             .onChange(of: selectedPhotos) { _, newItems in
@@ -1341,6 +1351,8 @@ private struct ExpenseEditorView: View {
     }
 
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        await MainActor.run { isLoadingPhotos = true }
         var imageDatas: [Data] = []
         for item in items {
             if let data = try? await item.loadTransferable(type: Data.self) {
@@ -1355,7 +1367,10 @@ private struct ExpenseEditorView: View {
                 }
             }
         }
-        await MainActor.run { selectedPhotos = [] }
+        await MainActor.run {
+            selectedPhotos = []
+            isLoadingPhotos = false
+        }
         if !imageDatas.isEmpty {
             await recognizeAmounts(from: imageDatas)
         }
@@ -1454,6 +1469,13 @@ private struct ExpenseEditorView: View {
     }
 
     private func save(allowDuplicate: Bool = false) {
+        // Saving mid-import would drop the screenshot the user just
+        // picked, leaving a record with no voucher.
+        guard !isLoadingPhotos, selectedPhotos.isEmpty else {
+            alertMessage = "截图还在导入中，等导入完再保存，避免漏掉凭证。"
+            Haptics.warning()
+            return
+        }
         var normalizedAmount = amountText
             .replacingOccurrences(of: "¥", with: "")
             .replacingOccurrences(of: "￥", with: "")
@@ -1472,14 +1494,19 @@ private struct ExpenseEditorView: View {
             Haptics.warning()
             return
         }
+        guard amount <= 99_999_999.99 else {
+            alertMessage = "金额太大了，请检查是不是多打了几个零（单条上限 ¥99,999,999.99）。"
+            Haptics.warning()
+            return
+        }
 
         // Guard against claiming the same expense twice: warn when an
         // existing record has the same amount, category and day.
         if !allowDuplicate {
-            let cents = Int((amount * 100).rounded())
+            let cents = (amount * 100).rounded()
             let duplicate = store.expenses.first { existing in
                 existing.id != expense?.id
-                    && Int((existing.amount * 100).rounded()) == cents
+                    && (existing.amount * 100).rounded() == cents
                     && existing.category == category
                     && Calendar.current.isDate(existing.date, inSameDayAs: date)
             }
@@ -1523,10 +1550,21 @@ private struct ExpenseEditorView: View {
             )
             savedExpense.status = status
 
-            if expense == nil {
-                store.add(savedExpense)
-            } else {
-                store.update(savedExpense)
+            let saved = expense == nil ? store.add(savedExpense) : store.update(savedExpense)
+            guard saved else {
+                // The write failed (or saving is blocked): stay in the
+                // editor with everything intact instead of closing as
+                // if it worked, and drop the files just written so a
+                // retry does not leave orphans behind.
+                for attachment in newlySavedAttachments {
+                    store.deleteAttachmentFiles(for: Expense(
+                        title: "", amount: 0, date: Date(), category: "", note: "",
+                        attachments: [attachment], isReimbursed: false
+                    ))
+                }
+                alertMessage = store.loadWarning ?? "保存失败，记录还没有保存，请重试。"
+                Haptics.warning()
+                return
             }
             Haptics.success()
             dismiss()
@@ -1922,7 +1960,7 @@ private struct AboutView: View {
         ("camera.viewfinder", "导入即识别金额", "付款截图、发票照片、PDF 电子发票（含扫描版）导入后自动识别价税合计/实付金额，点一下候选金额即可填入。"),
         ("arrow.triangle.2.circlepath", "三档报销状态", "未报销 → 已提交 → 已报销。打印交单后标为已提交，到账后标为已报销，避免同一批重复报销。右滑记录即可推进状态。"),
         ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
-        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去。"),
+        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去；保存失败会留在编辑页提醒，不会假装保存成功；截图没导入完不能保存，避免漏凭证。"),
         ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：可按年份切换（或看全部），报销进度、各月金额、类别汇总都只算所选年份，年底对账不会把两年混在一起。"),
         ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。"),
         ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")

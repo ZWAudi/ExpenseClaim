@@ -285,7 +285,9 @@ enum ExportService {
             for (index, expense) in sorted.enumerated() {
                 let noteText = expense.note.isEmpty ? "无备注" : expense.note
                 let detailWidth = contentWidth - 144 - 14 - 144
-                let noteHeight = textHeight("备注：\(noteText)", width: detailWidth, font: UIFont.systemFont(ofSize: 10.5), maxLines: 3)
+                // Long notes used to be cut at 3 lines in the detailed
+                // export; the card now grows to show up to 8.
+                let noteHeight = textHeight("备注：\(noteText)", width: detailWidth, font: UIFont.systemFont(ofSize: 10.5), maxLines: 8)
                 let cardHeight = max(124, 112 + noteHeight)
 
                 ensureSpace(cardHeight + 12)
@@ -357,9 +359,16 @@ enum ExportService {
                 // Amount
                 drawText("金额", in: CGRect(x: pageRect.width - margin - 124, y: y + 14, width: 110, height: 16),
                          font: UIFont.systemFont(ofSize: 10), color: secondary, alignment: .right)
-                drawText(expense.amount.currencyText,
+                // Shrink large amounts instead of truncating them.
+                let amountText = expense.amount.currencyText
+                var amountFontSize: CGFloat = 20
+                while amountFontSize > 11,
+                      (amountText as NSString).size(withAttributes: [.font: UIFont.boldSystemFont(ofSize: amountFontSize)]).width > 130 {
+                    amountFontSize -= 1
+                }
+                drawText(amountText,
                          in: CGRect(x: pageRect.width - margin - 144, y: y + 32, width: 130, height: 30),
-                         font: UIFont.boldSystemFont(ofSize: 20), color: teal, alignment: .right)
+                         font: UIFont.boldSystemFont(ofSize: amountFontSize), color: teal, alignment: .right)
 
                 y += cardHeight + 12
 
@@ -423,7 +432,7 @@ enum ExportService {
                              font: UIFont.systemFont(ofSize: 11), color: secondary)
                     y += 20
                     if !expense.note.isEmpty {
-                        let height = textHeight("备注：\(expense.note)", width: contentWidth, font: UIFont.systemFont(ofSize: 11), maxLines: 3)
+                        let height = textHeight("备注：\(expense.note)", width: contentWidth, font: UIFont.systemFont(ofSize: 11), maxLines: 8)
                         drawText("备注：\(expense.note)",
                                  in: CGRect(x: margin, y: y, width: contentWidth, height: height + 4),
                                  font: UIFont.systemFont(ofSize: 11), color: ink, lineBreakMode: .byWordWrapping)
