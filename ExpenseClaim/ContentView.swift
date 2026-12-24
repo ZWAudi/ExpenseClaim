@@ -22,7 +22,7 @@ struct ContentView: View {
     @State private var copyingExpense: Expense?
     @State private var exportFile: ExportFile?
     @State private var alertMessage: String?
-    @State private var recentlyDeleted: Expense?
+    @State private var recentlyDeleted: [Expense] = []
     @State private var pendingExport: PendingExportAction?
     @AppStorage("lastBackupAt") private var lastBackupAt: Double = 0
     @State private var pendingDeletionTasks: [UUID: Task<Void, Never>] = [:]
@@ -177,7 +177,7 @@ struct ContentView: View {
                     .padding(.trailing, 20)
                     .padding(.bottom, 18)
 
-                if let recentlyDeleted {
+                if !recentlyDeleted.isEmpty {
                     undoBanner(for: recentlyDeleted)
                         .padding(.horizontal, 20)
                         .padding(.bottom, 92)
@@ -690,17 +690,22 @@ struct ContentView: View {
         .accessibilityLabel("添加报销记录")
     }
 
-    private func undoBanner(for expense: Expense) -> some View {
+    private func undoBanner(for deleted: [Expense]) -> some View {
         HStack(spacing: 12) {
-            Text("已删除「\(expense.title)」")
+            Text(deleted.count == 1 ? "已删除「\(deleted[0].title)」" : "已删除 \(deleted.count) 条记录")
                 .font(.subheadline)
                 .lineLimit(1)
             Spacer()
             Button("撤销") {
-                pendingDeletionTasks[expense.id]?.cancel()
-                pendingDeletionTasks[expense.id] = nil
-                store.restore(expense)
-                withAnimation { recentlyDeleted = nil }
+                // Restore everything deleted in the undo window, not
+                // just the last one: deleting several records in a row
+                // used to leave all but the last one unrecoverable.
+                for expense in deleted {
+                    pendingDeletionTasks[expense.id]?.cancel()
+                    pendingDeletionTasks[expense.id] = nil
+                    store.restore(expense)
+                }
+                withAnimation { recentlyDeleted = [] }
             }
             .font(.subheadline.weight(.bold))
             .foregroundStyle(.teal)
@@ -712,7 +717,10 @@ struct ContentView: View {
     }
 
     private func deleteWithUndo(_ expense: Expense) {
-        withAnimation { recentlyDeleted = expense }
+        withAnimation {
+            recentlyDeleted.removeAll { $0.id == expense.id }
+            recentlyDeleted.append(expense)
+        }
         // Remove from list without deleting files yet, so undo can restore.
         store.removeRecord(expense)
         pendingDeletionTasks[expense.id]?.cancel()
@@ -726,8 +734,8 @@ struct ContentView: View {
                     store.deleteAttachmentFiles(for: expense)
                 }
                 pendingDeletionTasks[expense.id] = nil
-                if recentlyDeleted?.id == expense.id {
-                    withAnimation { recentlyDeleted = nil }
+                withAnimation {
+                    recentlyDeleted.removeAll { $0.id == expense.id }
                 }
             }
         }
@@ -806,7 +814,11 @@ struct ContentView: View {
                 if let restoredTitle = outcome.exportTitle, !restoredTitle.isEmpty {
                     exportTitle = ExportService.sanitizedTitle(restoredTitle)
                 }
-                var message = "恢复完成：新增 \(outcome.added) 条，跳过已存在的 \(outcome.skipped) 条。"
+                var message = "恢复完成：新增 \(outcome.added) 条"
+                if outcome.updated > 0 {
+                    message += "，用备份里的新版本更新了 \(outcome.updated) 条"
+                }
+                message += "，跳过已存在且不比备份旧的 \(outcome.skipped) 条。"
                 if outcome.missingAttachments > 0 {
                     message += "注意：有 \(outcome.missingAttachments) 个附件文件缺失，相关记录的附件无法查看。"
                 }
@@ -1962,8 +1974,8 @@ private struct AboutView: View {
         ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
         ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去；保存失败会留在编辑页提醒，不会假装保存成功；截图没导入完不能保存，避免漏凭证。"),
         ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：可按年份切换（或看全部），报销进度、各月金额、类别汇总都只算所选年份，年底对账不会把两年混在一起。"),
-        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。"),
-        ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
+        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。从备份恢复时，备份里改得更新的记录会更新到手机上，手机上更新的不会被旧备份覆盖。"),
+        ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销，连删几条也能一并撤销回来；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
     ]
 
     var body: some View {

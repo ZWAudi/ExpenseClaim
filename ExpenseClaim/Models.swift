@@ -56,6 +56,12 @@ struct Expense: Identifiable, Codable, Equatable {
     /// when absent the status falls back to the old isReimbursed flag.
     var statusRaw: String? = nil
     var createdAt: Date = Date()
+    /// Optional so records and backups from older versions still decode.
+    /// Lets a restore tell which copy of the same record is newer
+    /// instead of silently keeping whichever is already on the phone.
+    var updatedAt: Date? = nil
+
+    var lastModifiedAt: Date { updatedAt ?? createdAt }
 
     var status: ExpenseStatus {
         get {
@@ -135,6 +141,8 @@ final class ExpenseStore: ObservableObject {
     /// the editor can stay open instead of pretending the save worked.
     @discardableResult
     func add(_ expense: Expense) -> Bool {
+        var expense = expense
+        expense.updatedAt = Date()
         expenses.append(expense)
         guard save() else {
             expenses.removeAll { $0.id == expense.id }
@@ -147,6 +155,8 @@ final class ExpenseStore: ObservableObject {
     func update(_ expense: Expense) -> Bool {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return false }
         let oldExpense = expenses[index]
+        var expense = expense
+        expense.updatedAt = Date()
         expenses[index] = expense
         guard save() else {
             // Roll back in memory too, and keep the removed vouchers:
@@ -191,6 +201,7 @@ final class ExpenseStore: ObservableObject {
         for index in expenses.indices where ids.contains(expenses[index].id)
             && Self.isForwardTransition(from: expenses[index].status, to: status) {
             expenses[index].status = status
+            expenses[index].updatedAt = Date()
             changed = true
         }
         if changed {
@@ -229,6 +240,7 @@ final class ExpenseStore: ObservableObject {
     func setStatus(_ status: ExpenseStatus, for expense: Expense) {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
         expenses[index].status = status
+        expenses[index].updatedAt = Date()
         save()
     }
 
@@ -736,9 +748,12 @@ extension ExpenseStore {
         return url
     }
 
-    /// Restores records from a backup file. Existing record IDs are skipped,
-    /// so restoring the same backup twice never duplicates data.
-    func restoreBackup(from data: Data) throws -> (added: Int, skipped: Int, missingAttachments: Int, exportTitle: String?) {
+    /// Restores records from a backup file. Restoring the same backup
+    /// twice never duplicates data: a record already on the phone is
+    /// only replaced when the backup copy was modified later (e.g. the
+    /// backup was made on another phone after editing it there), and
+    /// a newer on-phone copy is never overwritten by an older backup.
+    func restoreBackup(from data: Data) throws -> (added: Int, updated: Int, skipped: Int, missingAttachments: Int, exportTitle: String?) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let backup = try decoder.decode(ExpenseBackup.self, from: data)
@@ -755,12 +770,21 @@ extension ExpenseStore {
             }
         }
 
-        let existingIDs = Set(expenses.map(\.id))
         var added = 0
+        var updated = 0
         var skipped = 0
+        var orphanedAttachments: [ExpenseAttachment] = []
         for expense in backup.expenses {
-            if existingIDs.contains(expense.id) {
-                skipped += 1
+            if let index = expenses.firstIndex(where: { $0.id == expense.id }) {
+                let existing = expenses[index]
+                if expense != existing, expense.lastModifiedAt > existing.lastModifiedAt {
+                    let keptIDs = Set(expense.attachments.map(\.id))
+                    orphanedAttachments.append(contentsOf: existing.attachments.filter { !keptIDs.contains($0.id) })
+                    expenses[index] = expense
+                    updated += 1
+                } else {
+                    skipped += 1
+                }
             } else {
                 expenses.append(expense)
                 added += 1
@@ -769,12 +793,22 @@ extension ExpenseStore {
         // A successful restore is also the way out of a corrupt-data
         // state: clear the save block first, otherwise the restored
         // records would vanish on the next launch.
+        var saved = true
         if loadFailed {
             loadFailed = false
             loadWarning = nil
-            save()
-        } else if added > 0 {
-            save()
+            saved = save()
+        } else if added > 0 || updated > 0 {
+            saved = save()
+        }
+        // Vouchers dropped by a newer backup copy are deleted only
+        // after the updated records are safely on disk, and only if
+        // no remaining record still references the same file.
+        if saved {
+            let referencedNames = Set(expenses.flatMap { $0.attachments.map(\.fileName) })
+            for attachment in orphanedAttachments where !referencedNames.contains(attachment.fileName) {
+                deleteAttachmentFile(attachment)
+            }
         }
         // Count attachments whose files are still missing after the
         // restore (e.g. an incomplete backup), so the user is told
@@ -789,6 +823,6 @@ extension ExpenseStore {
                 }
             }
         }
-        return (added: added, skipped: skipped, missingAttachments: missingAttachments, exportTitle: backup.exportTitle)
+        return (added: added, updated: updated, skipped: skipped, missingAttachments: missingAttachments, exportTitle: backup.exportTitle)
     }
 }
