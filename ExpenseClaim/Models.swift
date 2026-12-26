@@ -808,8 +808,11 @@ extension ExpenseStore {
             // Replace a missing or empty (truncated) file with the
             // backup copy; keeping the empty shell would leave the
             // voucher broken even though the backup had it intact.
-            let existingAttributes: [FileAttributeKey: Any]? = try? fileManager.attributesOfItem(atPath: url.path)
-            let existingSize: NSNumber? = existingAttributes?[.size] as? NSNumber
+            var existingSize: NSNumber? = nil
+            if let existingAttributes = try? fileManager.attributesOfItem(atPath: url.path),
+               let size = existingAttributes[.size] as? NSNumber {
+                existingSize = size
+            }
             if existingSize == nil || existingSize?.intValue == 0 {
                 try? fileData.write(to: url, options: .atomic)
                 thumbnailCache.removeAllObjects()

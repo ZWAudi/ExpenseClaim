@@ -476,7 +476,7 @@ enum ExportService {
                         width: contentWidth,
                         height: pageRect.height - y - 48
                     )
-                    if let image, image.size.width > 0, image.size.height > 0 {
+                    if let image = image, image.size.width > 0, image.size.height > 0 {
                         let imageSize = image.size
                         let scale = min(availableRect.width / imageSize.width, availableRect.height / imageSize.height)
                         let drawSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
