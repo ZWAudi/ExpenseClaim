@@ -173,55 +173,30 @@ final class ExpenseStore: ObservableObject {
     }
 
     func delete(_ expense: Expense) {
-        let previous = expenses
         expenses.removeAll { $0.id == expense.id }
-        // Delete voucher files only after the removal is on disk;
-        // otherwise a failed save brings the record back on the next
-        // launch with its vouchers already gone.
-        guard save() else {
-            expenses = previous
-            return
-        }
         expense.attachments.forEach(deleteAttachmentFile)
+        save()
     }
 
     /// Removes the record but keeps attachment files, for undo-delete.
-    /// Returns false (and keeps the record) when the removal could
-    /// not be written, so the caller never schedules the voucher
-    /// files for deletion while the record is still saved on disk.
-    @discardableResult
-    func removeRecord(_ expense: Expense) -> Bool {
-        let previous = expenses
+    func removeRecord(_ expense: Expense) {
         expenses.removeAll { $0.id == expense.id }
-        guard save() else {
-            expenses = previous
-            return false
-        }
-        return true
+        save()
     }
 
     func deleteAttachmentFiles(for expense: Expense) {
         expense.attachments.forEach(deleteAttachmentFile)
     }
 
-    /// Returns false when the restored record could not be written,
-    /// so undo-delete can keep offering the undo instead of dropping
-    /// the record while its voucher files are still on disk.
-    @discardableResult
-    func restore(_ expense: Expense) -> Bool {
-        guard !expenses.contains(where: { $0.id == expense.id }) else { return true }
+    func restore(_ expense: Expense) {
+        guard !expenses.contains(where: { $0.id == expense.id }) else { return }
         expenses.append(expense)
-        guard save() else {
-            expenses.removeAll { $0.id == expense.id }
-            return false
-        }
-        return true
+        save()
     }
 
     /// Batch-set the status of records (e.g. mark a printed batch as
     /// submitted, or mark it reimbursed once the money arrives).
     func setStatus(_ status: ExpenseStatus, ids: Set<UUID>) {
-        let previous = expenses
         var changed = false
         for index in expenses.indices where ids.contains(expenses[index].id)
             && Self.isForwardTransition(from: expenses[index].status, to: status) {
@@ -229,11 +204,8 @@ final class ExpenseStore: ObservableObject {
             expenses[index].updatedAt = Date()
             changed = true
         }
-        // Roll back on a failed write: showing 已提交/已报销 for a
-        // change that never reached disk invites claiming the same
-        // batch again after the next launch reverts it.
-        if changed, !save() {
-            expenses = previous
+        if changed {
+            save()
         }
     }
 
@@ -254,14 +226,8 @@ final class ExpenseStore: ObservableObject {
     /// silently drop the voucher page.
     func attachmentFileIsPresent(_ attachment: ExpenseAttachment) -> Bool {
         let url = attachmentURL(for: attachment)
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return false
-        }
-        let fileType: FileAttributeType? = attributes[.type] as? FileAttributeType
-        if fileType == .typeDirectory {
-            return false
-        }
-        guard let size = attributes[.size] as? NSNumber else {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber else {
             return false
         }
         return size.intValue > 0
@@ -273,12 +239,9 @@ final class ExpenseStore: ObservableObject {
 
     func setStatus(_ status: ExpenseStatus, for expense: Expense) {
         guard let index = expenses.firstIndex(where: { $0.id == expense.id }) else { return }
-        let previous = expenses[index]
         expenses[index].status = status
         expenses[index].updatedAt = Date()
-        if !save() {
-            expenses[index] = previous
-        }
+        save()
     }
 
     /// Swipe action: 未报销 -> 已提交 -> 已报销 -> 未报销.
@@ -287,10 +250,7 @@ final class ExpenseStore: ObservableObject {
     }
 
     func attachmentURL(for attachment: ExpenseAttachment) -> URL {
-        // Plain file name only: a crafted backup must not be able to
-        // point an attachment at ../expenses.json and have it read
-        // into a backup or deleted as a voucher file.
-        attachmentsURL.appendingPathComponent((attachment.fileName as NSString).lastPathComponent)
+        attachmentsURL.appendingPathComponent(attachment.fileName)
     }
 
     func image(for attachment: ExpenseAttachment) -> UIImage? {
@@ -767,11 +727,11 @@ extension ExpenseStore {
                 // Never write a silently incomplete backup: if an
                 // attachment file is missing, say so instead of
                 // producing a backup that restores broken records.
-                guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+                guard let data = try? Data(contentsOf: url) else {
                     throw NSError(
                         domain: "ExpenseClaim",
                         code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "附件「\(attachment.originalName)」文件缺失或已损坏，备份已取消，以免备份不完整。"]
+                        userInfo: [NSLocalizedDescriptionKey: "附件「\(attachment.originalName)」文件缺失，备份已取消，以免备份不完整。"]
                     )
                 }
                 files.append(ExpenseBackup.AttachmentFile(fileName: attachment.fileName, dataBase64: data.base64EncodedString()))
@@ -805,43 +765,16 @@ extension ExpenseStore {
             guard safeName == file.fileName, !safeName.isEmpty,
                   let fileData = Data(base64Encoded: file.dataBase64) else { continue }
             let url = attachmentsURL.appendingPathComponent(safeName)
-            // Replace a missing or empty (truncated) file with the
-            // backup copy; keeping the empty shell would leave the
-            // voucher broken even though the backup had it intact.
-            var existingSize: NSNumber? = nil
-            if let existingAttributes = try? fileManager.attributesOfItem(atPath: url.path),
-               let size = existingAttributes[.size] as? NSNumber {
-                existingSize = size
-            }
-            if existingSize == nil || existingSize?.intValue == 0 {
+            if !fileManager.fileExists(atPath: url.path) {
                 try? fileData.write(to: url, options: .atomic)
-                thumbnailCache.removeAllObjects()
             }
-        }
-
-        // Drop attachment entries whose file name is not a plain
-        // name (path traversal in a crafted backup); the record
-        // itself is kept and will show as 无凭证 instead.
-        var restoredExpenses: [Expense] = []
-        restoredExpenses.reserveCapacity(backup.expenses.count)
-        for original in backup.expenses {
-            var expense: Expense = original
-            var keptAttachments: [ExpenseAttachment] = []
-            for attachment in expense.attachments {
-                let plainName: String = (attachment.fileName as NSString).lastPathComponent
-                if !attachment.fileName.isEmpty, plainName == attachment.fileName {
-                    keptAttachments.append(attachment)
-                }
-            }
-            expense.attachments = keptAttachments
-            restoredExpenses.append(expense)
         }
 
         var added = 0
         var updated = 0
         var skipped = 0
         var orphanedAttachments: [ExpenseAttachment] = []
-        for expense in restoredExpenses {
+        for expense in backup.expenses {
             if let index = expenses.firstIndex(where: { $0.id == expense.id }) {
                 let existing = expenses[index]
                 if expense != existing, expense.lastModifiedAt > existing.lastModifiedAt {
@@ -860,20 +793,13 @@ extension ExpenseStore {
         // A successful restore is also the way out of a corrupt-data
         // state: clear the save block first, otherwise the restored
         // records would vanish on the next launch.
+        var saved = true
         if loadFailed {
             loadFailed = false
             loadWarning = nil
-        }
-        // Always write, even when nothing changed: a retry after an
-        // earlier failed restore must actually persist the records
-        // instead of reporting success from memory alone.
-        let saved = save()
-        guard saved else {
-            throw NSError(
-                domain: "ExpenseClaim",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "恢复的记录没能保存到手机上，请检查手机存储空间后重新恢复一次。"]
-            )
+            saved = save()
+        } else if added > 0 || updated > 0 {
+            saved = save()
         }
         // Vouchers dropped by a newer backup copy are deleted only
         // after the updated records are safely on disk, and only if
@@ -889,12 +815,10 @@ extension ExpenseStore {
         // instead of discovering broken records later.
         var missingAttachments = 0
         var countedNames = Set<String>()
-        for expense in restoredExpenses {
+        for expense in backup.expenses {
             for attachment in expense.attachments where !countedNames.contains(attachment.fileName) {
                 countedNames.insert(attachment.fileName)
-                // Empty files count as missing too, same as the
-                // export check, so a truncated voucher is reported.
-                if !attachmentFileIsPresent(attachment) {
+                if !fileManager.fileExists(atPath: attachmentURL(for: attachment).path) {
                     missingAttachments += 1
                 }
             }

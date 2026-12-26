@@ -128,28 +128,6 @@ enum ExportService {
                 )
             }
 
-            /// Draws text shrinking the font instead of truncating, so
-            /// a large year-end total is never printed cut off.
-            func drawFittedText(
-                _ text: String,
-                in rect: CGRect,
-                baseSize: CGFloat,
-                bold: Bool,
-                color: UIColor,
-                alignment: NSTextAlignment = .left,
-                minSize: CGFloat = 8
-            ) {
-                var size: CGFloat = baseSize
-                var font: UIFont = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
-                var width: CGFloat = (text as NSString).size(withAttributes: [.font: font]).width
-                while width > rect.width, size > minSize {
-                    size -= 1
-                    font = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
-                    width = (text as NSString).size(withAttributes: [.font: font]).width
-                }
-                drawText(text, in: rect, font: font, color: color, alignment: alignment)
-            }
-
             func textHeight(_ text: String, width: CGFloat, font: UIFont, maxLines: Int) -> CGFloat {
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.lineBreakMode = .byWordWrapping
@@ -247,15 +225,14 @@ enum ExportService {
                          in: CGRect(x: margin + 20, y: y + 80, width: 330, height: 18),
                          font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
             }
-            drawFittedText("待报销 \(unreimbursed.currencyText) · 已提交 \(submitted.currencyText) · 已报销 \(reimbursed.currencyText)",
-                           in: CGRect(x: margin + 20, y: y + 104, width: 330, height: 18),
-                           baseSize: 11, bold: false, color: UIColor.white.withAlphaComponent(0.86))
+            drawText("待报销 \(unreimbursed.currencyText) · 已提交 \(submitted.currencyText) · 已报销 \(reimbursed.currencyText)",
+                     in: CGRect(x: margin + 20, y: y + 104, width: 330, height: 18),
+                     font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86))
 
             drawText("合计金额", in: CGRect(x: pageRect.width - margin - 190, y: y + 18, width: 170, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: UIColor.white.withAlphaComponent(0.86), alignment: .right)
-            drawFittedText(total.currencyText,
-                           in: CGRect(x: pageRect.width - margin - 220, y: y + 40, width: 200, height: 40),
-                           baseSize: 28, bold: true, color: .white, alignment: .right, minSize: 12)
+            drawText(total.currencyText, in: CGRect(x: pageRect.width - margin - 220, y: y + 40, width: 200, height: 40),
+                     font: UIFont.boldSystemFont(ofSize: 28), color: .white, alignment: .right)
 
             y += 152
 
@@ -410,15 +387,14 @@ enum ExportService {
             UIBezierPath(roundedRect: totalRect, cornerRadius: 14).stroke()
             drawText("合计（\(sorted.count) 条）", in: CGRect(x: margin + 16, y: y + 10, width: 220, height: 18),
                      font: UIFont.systemFont(ofSize: 11), color: secondary)
-            drawFittedText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
-                           in: CGRect(x: margin + 16, y: y + 32, width: 360, height: 18),
-                           baseSize: 11, bold: false, color: ink)
-            drawFittedText("合计大写：\(total.chineseUppercaseAmountText)",
-                           in: CGRect(x: margin + 16, y: y + 54, width: contentWidth - 32, height: 18),
-                           baseSize: 11, bold: false, color: ink, minSize: 7)
-            drawFittedText(total.currencyText,
-                           in: CGRect(x: pageRect.width - margin - 210, y: y + 16, width: 194, height: 34),
-                           baseSize: 24, bold: true, color: teal, alignment: .right, minSize: 12)
+            drawText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
+                     in: CGRect(x: margin + 16, y: y + 32, width: 360, height: 18),
+                     font: UIFont.systemFont(ofSize: 11), color: ink)
+            drawText("合计大写：\(total.chineseUppercaseAmountText)",
+                     in: CGRect(x: margin + 16, y: y + 54, width: contentWidth - 32, height: 18),
+                     font: UIFont.systemFont(ofSize: 11), color: ink)
+            drawText(total.currencyText, in: CGRect(x: pageRect.width - margin - 210, y: y + 16, width: 194, height: 34),
+                     font: UIFont.boldSystemFont(ofSize: 24), color: teal, alignment: .right)
             y += 106
 
             let signatureTitles = ["报销人", "审核人", "日期"]
@@ -440,10 +416,7 @@ enum ExportService {
             // ---------- Full-size image attachment pages ----------
             for (index, expense) in sorted.enumerated() {
                 for attachment in expense.attachments where attachment.kind == .image {
-                    // A corrupt/unreadable voucher still gets its page,
-                    // clearly marked, instead of silently vanishing
-                    // from the printed bundle.
-                    let image: UIImage? = store.image(for: attachment)
+                    guard let image = store.image(for: attachment) else { continue }
                     pageNumber += 1
                     beginPage()
 
@@ -476,8 +449,8 @@ enum ExportService {
                         width: contentWidth,
                         height: pageRect.height - y - 48
                     )
-                    if let image = image, image.size.width > 0, image.size.height > 0 {
-                        let imageSize = image.size
+                    let imageSize = image.size
+                    if imageSize.width > 0, imageSize.height > 0 {
                         let scale = min(availableRect.width / imageSize.width, availableRect.height / imageSize.height)
                         let drawSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
                         let drawRect = CGRect(
@@ -491,11 +464,6 @@ enum ExportService {
                         border.lineWidth = 1
                         border.stroke()
                         image.draw(in: drawRect)
-                    } else {
-                        drawText("附件文件已损坏或丢失，无法打印\n请回 App 里重新导入这张凭证后再导出",
-                                 in: CGRect(x: margin, y: availableRect.midY - 30, width: contentWidth, height: 60),
-                                 font: UIFont.boldSystemFont(ofSize: 15), color: teal,
-                                 alignment: .center, lineBreakMode: .byWordWrapping)
                     }
                     drawFooter()
                 }
@@ -505,25 +473,9 @@ enum ExportService {
             if !pdfAttachments.isEmpty {
                 pageNumber += 1
                 beginPage()
-                // Invoice files that no longer open are marked in the
-                // list below instead of being promised and then
-                // silently absent from the merged pages.
-                var unreadableCount: Int = 0
-                for item in pdfAttachments {
-                    let url: URL = store.attachmentURL(for: item.attachment)
-                    if PDFDocument(url: url) == nil {
-                        unreadableCount += 1
-                    }
-                }
                 drawText("PDF 发票附件", in: CGRect(x: margin, y: y + 120, width: contentWidth, height: 36),
                          font: UIFont.boldSystemFont(ofSize: 26), color: teal, alignment: .center)
-                let subtitle: String
-                if unreadableCount == 0 {
-                    subtitle = "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件"
-                } else {
-                    subtitle = "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件，其中 \(unreadableCount) 个已损坏无法附上（清单里已标注）"
-                }
-                drawText(subtitle,
+                drawText("以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件",
                          in: CGRect(x: margin, y: y + 168, width: contentWidth, height: 20),
                          font: UIFont.systemFont(ofSize: 12), color: secondary, alignment: .center)
                 var listY = y + 220
@@ -534,10 +486,7 @@ enum ExportService {
                         beginPage()
                         listY = y + 20
                     }
-                    let itemURL: URL = store.attachmentURL(for: item.attachment)
-                    let readable: Bool = PDFDocument(url: itemURL) != nil
-                    let suffix: String = readable ? "" : "（文件损坏，未能附上）"
-                    drawText("\(item.index). \(item.expense.title) · \(item.expense.amount.currencyText) · \(item.attachment.originalName)\(suffix)",
+                    drawText("\(item.index). \(item.expense.title) · \(item.expense.amount.currencyText) · \(item.attachment.originalName)",
                              in: CGRect(x: margin + 40, y: listY, width: contentWidth - 80, height: 20),
                              font: UIFont.systemFont(ofSize: 12), color: ink, alignment: .center)
                     listY += 28
@@ -790,8 +739,7 @@ enum ExportService {
                 baseSize: CGFloat,
                 bold: Bool,
                 color: UIColor,
-                minSize: CGFloat = 5,
-                alignment: NSTextAlignment = .left
+                minSize: CGFloat = 5
             ) {
                 var size: CGFloat = baseSize
                 var font: UIFont = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
@@ -801,7 +749,7 @@ enum ExportService {
                     font = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
                     width = (text as NSString).size(withAttributes: [.font: font]).width
                 }
-                drawText(text, in: rect, font: font, color: color, alignment: alignment)
+                drawText(text, in: rect, font: font, color: color)
             }
 
             func drawThumbnail(for expense: Expense, in rect: CGRect) {
@@ -1010,9 +958,9 @@ enum ExportService {
             drawText("合计金额",
                      in: CGRect(x: pageRect.width - margin - 190, y: margin + 8, width: 174, height: 14),
                      font: UIFont.systemFont(ofSize: 9.5), color: UIColor.white.withAlphaComponent(0.86), alignment: .right)
-            drawFittedText(total.currencyText,
-                           in: CGRect(x: pageRect.width - margin - 220, y: margin + 23, width: 204, height: 30),
-                           baseSize: 22, bold: true, color: .white, minSize: 11, alignment: .right)
+            drawText(total.currencyText,
+                     in: CGRect(x: pageRect.width - margin - 220, y: margin + 23, width: 204, height: 30),
+                     font: UIFont.boldSystemFont(ofSize: 22), color: .white, alignment: .right)
 
             // ---------- Record grid ----------
             if sorted.isEmpty {
@@ -1047,15 +995,15 @@ enum ExportService {
             divider.lineWidth = 1
             divider.stroke()
 
-            drawFittedText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
-                           in: CGRect(x: margin, y: footerTop + 7, width: 360, height: 17),
-                           baseSize: 11.5, bold: true, color: ink, minSize: 8)
+            drawText("待报销 \(unreimbursed.currencyText)    已提交 \(submitted.currencyText)    已报销 \(reimbursed.currencyText)",
+                     in: CGRect(x: margin, y: footerTop + 7, width: 360, height: 17),
+                     font: UIFont.boldSystemFont(ofSize: 11.5), color: ink)
             drawText("左侧竖条：深色已报销 · 中灰已提交 · 浅灰未报销",
                      in: CGRect(x: pageRect.width - margin - 230, y: footerTop + 9, width: 230, height: 14),
                      font: UIFont.systemFont(ofSize: 8.5), color: secondary, alignment: .right)
-            drawFittedText("合计大写：\(total.chineseUppercaseAmountText)",
-                           in: CGRect(x: margin, y: footerTop + 27, width: contentWidth, height: 15),
-                           baseSize: 10, bold: false, color: ink, minSize: 7)
+            drawText("合计大写：\(total.chineseUppercaseAmountText)",
+                     in: CGRect(x: margin, y: footerTop + 27, width: contentWidth, height: 15),
+                     font: UIFont.systemFont(ofSize: 10), color: ink)
 
             let signatureTitles: [String] = ["报销人", "审核人", "日期"]
             let signatureWidth: CGFloat = (contentWidth - 40) / 3

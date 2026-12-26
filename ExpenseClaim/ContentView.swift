@@ -697,7 +697,15 @@ struct ContentView: View {
                 .lineLimit(1)
             Spacer()
             Button("撤销") {
-                undoDelete(deleted)
+                // Restore everything deleted in the undo window, not
+                // just the last one: deleting several records in a row
+                // used to leave all but the last one unrecoverable.
+                for expense in deleted {
+                    pendingDeletionTasks[expense.id]?.cancel()
+                    pendingDeletionTasks[expense.id] = nil
+                    store.restore(expense)
+                }
+                withAnimation { recentlyDeleted = [] }
             }
             .font(.subheadline.weight(.bold))
             .foregroundStyle(.teal)
@@ -708,42 +716,13 @@ struct ContentView: View {
         .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
     }
 
-    private func undoDelete(_ deleted: [Expense]) {
-        // Restore everything deleted in the undo window, not just
-        // the last one: deleting several records in a row used to
-        // leave all but the last one unrecoverable. Records that
-        // could not be written back stay in the banner so the undo
-        // can be retried; their voucher files are kept either way.
-        var failed: [Expense] = []
-        for expense in deleted {
-            pendingDeletionTasks[expense.id]?.cancel()
-            pendingDeletionTasks[expense.id] = nil
-            let restored: Bool = store.restore(expense)
-            if !restored {
-                failed.append(expense)
-            }
-        }
-        withAnimation { recentlyDeleted = failed }
-        if !failed.isEmpty {
-            alertMessage = store.loadWarning ?? "撤销删除没能保存，记录还在撤销栏里，请重试。"
-            Haptics.warning()
-        }
-    }
-
     private func deleteWithUndo(_ expense: Expense) {
-        // Remove from list without deleting files yet, so undo can
-        // restore. If the removal cannot be written, keep the record
-        // and say so instead of deleting its vouchers 5 seconds
-        // later while the record is still saved on disk.
-        guard store.removeRecord(expense) else {
-            alertMessage = store.loadWarning ?? "删除没能保存，记录还在，请重试。"
-            Haptics.warning()
-            return
-        }
         withAnimation {
             recentlyDeleted.removeAll { $0.id == expense.id }
             recentlyDeleted.append(expense)
         }
+        // Remove from list without deleting files yet, so undo can restore.
+        store.removeRecord(expense)
         pendingDeletionTasks[expense.id]?.cancel()
         pendingDeletionTasks[expense.id] = Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -846,13 +825,7 @@ struct ContentView: View {
                 alertMessage = message
                 Haptics.success()
             } catch {
-                // Our own restore errors already say what to do;
-                // anything else is most likely the wrong file.
-                if (error as NSError).domain == "ExpenseClaim" {
-                    alertMessage = error.localizedDescription
-                } else {
-                    alertMessage = "恢复失败，请确认选择的是报销记账的备份文件。"
-                }
+                alertMessage = "恢复失败，请确认选择的是报销记账的备份文件。"
                 Haptics.warning()
             }
         case .failure(let error):
@@ -1538,14 +1511,6 @@ private struct ExpenseEditorView: View {
             Haptics.warning()
             return
         }
-        // Amounts are stored to the cent, so 0.001 would round to a
-        // ¥0.00 record that still counts as a claim line.
-        let roundedAmount: Double = (amount * 100).rounded() / 100
-        guard roundedAmount > 0 else {
-            alertMessage = "金额太小了，四舍五入后是 ¥0.00，请检查填写。"
-            Haptics.warning()
-            return
-        }
 
         // Guard against claiming the same expense twice: warn when an
         // existing record has the same amount, category and day.
@@ -1587,7 +1552,7 @@ private struct ExpenseEditorView: View {
             var savedExpense = Expense(
                 id: expense?.id ?? UUID(),
                 title: trimmedTitle.isEmpty ? category : trimmedTitle,
-                amount: roundedAmount,
+                amount: (amount * 100).rounded() / 100,
                 date: date,
                 category: category,
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2006,10 +1971,10 @@ private struct AboutView: View {
     private let features: [(icon: String, title: String, detail: String)] = [
         ("camera.viewfinder", "导入即识别金额", "付款截图、发票照片、PDF 电子发票（含扫描版）导入后自动识别价税合计/实付金额，点一下候选金额即可填入。"),
         ("arrow.triangle.2.circlepath", "三档报销状态", "未报销 → 已提交 → 已报销。打印交单后标为已提交，到账后标为已报销，避免同一批重复报销。右滑记录即可推进状态。"),
-        ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额，金额再大也会自动缩小字号完整显示，不会截断。附件文件损坏打不开时，导出里会留一页明确标注，不会悄悄少一页凭证。"),
-        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去；保存失败会留在编辑页提醒，不会假装保存成功；标状态、删除、撤销删除保存失败时也会退回原样并提醒，不会出现界面显示已报销、重开又变回去的情况；截图没导入完不能保存，避免漏凭证；小到四舍五入为 ¥0.00 的金额不能保存。"),
+        ("printer.fill", "黑白打印友好", "导出为灰度正规版式：详细版带缩略图、时间、金额、备注和附件原图；单页版自动排版省纸。合计带中文大写金额。"),
+        ("exclamationmark.shield.fill", "防漏防重", "导出前提醒无凭证或附件文件丢失的记录；批量标状态只向前推进，已报销的不会被打回已提交；同金额同类别同日期保存时提醒可能重复；导出文件标注范围，防止把筛选后的表当全部交上去；保存失败会留在编辑页提醒，不会假装保存成功；截图没导入完不能保存，避免漏凭证。"),
         ("chart.bar.fill", "统计一览", "点首页顶部总金额卡片进入统计：可按年份切换（或看全部），报销进度、各月金额、类别汇总都只算所选年份，年底对账不会把两年混在一起。"),
-        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。附件文件缺失或损坏时备份会取消并提醒，不会生成一份不完整的备份。从备份恢复时，备份里改得更新的记录会更新到手机上，手机上更新的不会被旧备份覆盖；手机上已损坏成空文件的附件会用备份里的补回；恢复没能真正保存时会明确报错，不会假装恢复完成。"),
+        ("externaldrive.badge.checkmark", "备份与恢复", "一个备份文件带全部记录和附件原文件。超过两周没备份首页会提醒，建议定期备份到文件 App 或发给自己保存。万一数据文件损坏，打开时会自动从上一份备份恢复并在首页提醒，不会悄悄变空。从备份恢复时，备份里改得更新的记录会更新到手机上，手机上更新的不会被旧备份覆盖。"),
         ("hand.tap.fill", "顺手操作", "长按记录可复制一条（常报项目不用重填）；左滑删除可撤销，连删几条也能一并撤销回来；类别一排胶囊点选；搜索、月份筛选、排序都在首页。")
     ]
 
