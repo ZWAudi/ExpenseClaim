@@ -697,25 +697,7 @@ struct ContentView: View {
                 .lineLimit(1)
             Spacer()
             Button("撤销") {
-                // Restore everything deleted in the undo window, not
-                // just the last one: deleting several records in a row
-                // used to leave all but the last one unrecoverable.
-                // Records that could not be written back stay in the
-                // banner so the undo can be retried; their voucher
-                // files are kept either way.
-                var failed: [Expense] = []
-                for expense in deleted {
-                    pendingDeletionTasks[expense.id]?.cancel()
-                    pendingDeletionTasks[expense.id] = nil
-                    if !store.restore(expense) {
-                        failed.append(expense)
-                    }
-                }
-                withAnimation { recentlyDeleted = failed }
-                if !failed.isEmpty {
-                    alertMessage = store.loadWarning ?? "撤销删除没能保存，记录还在撤销栏里，请重试。"
-                    Haptics.warning()
-                }
+                undoDelete(deleted)
             }
             .font(.subheadline.weight(.bold))
             .foregroundStyle(.teal)
@@ -724,6 +706,28 @@ struct ContentView: View {
         .padding(.vertical, 13)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+    }
+
+    private func undoDelete(_ deleted: [Expense]) {
+        // Restore everything deleted in the undo window, not just
+        // the last one: deleting several records in a row used to
+        // leave all but the last one unrecoverable. Records that
+        // could not be written back stay in the banner so the undo
+        // can be retried; their voucher files are kept either way.
+        var failed: [Expense] = []
+        for expense in deleted {
+            pendingDeletionTasks[expense.id]?.cancel()
+            pendingDeletionTasks[expense.id] = nil
+            let restored: Bool = store.restore(expense)
+            if !restored {
+                failed.append(expense)
+            }
+        }
+        withAnimation { recentlyDeleted = failed }
+        if !failed.isEmpty {
+            alertMessage = store.loadWarning ?? "撤销删除没能保存，记录还在撤销栏里，请重试。"
+            Haptics.warning()
+        }
     }
 
     private func deleteWithUndo(_ expense: Expense) {
@@ -844,9 +848,11 @@ struct ContentView: View {
             } catch {
                 // Our own restore errors already say what to do;
                 // anything else is most likely the wrong file.
-                alertMessage = (error as NSError).domain == "ExpenseClaim"
-                    ? error.localizedDescription
-                    : "恢复失败，请确认选择的是报销记账的备份文件。"
+                if (error as NSError).domain == "ExpenseClaim" {
+                    alertMessage = error.localizedDescription
+                } else {
+                    alertMessage = "恢复失败，请确认选择的是报销记账的备份文件。"
+                }
                 Haptics.warning()
             }
         case .failure(let error):
@@ -1534,7 +1540,7 @@ private struct ExpenseEditorView: View {
         }
         // Amounts are stored to the cent, so 0.001 would round to a
         // ¥0.00 record that still counts as a claim line.
-        let roundedAmount = (amount * 100).rounded() / 100
+        let roundedAmount: Double = (amount * 100).rounded() / 100
         guard roundedAmount > 0 else {
             alertMessage = "金额太小了，四舍五入后是 ¥0.00，请检查填写。"
             Haptics.warning()

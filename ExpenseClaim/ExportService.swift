@@ -141,10 +141,11 @@ enum ExportService {
             ) {
                 var size: CGFloat = baseSize
                 var font: UIFont = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
-                while size > minSize,
-                      (text as NSString).size(withAttributes: [.font: font]).width > rect.width {
+                var width: CGFloat = (text as NSString).size(withAttributes: [.font: font]).width
+                while width > rect.width, size > minSize {
                     size -= 1
                     font = bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
+                    width = (text as NSString).size(withAttributes: [.font: font]).width
                 }
                 drawText(text, in: rect, font: font, color: color, alignment: alignment)
             }
@@ -442,7 +443,7 @@ enum ExportService {
                     // A corrupt/unreadable voucher still gets its page,
                     // clearly marked, instead of silently vanishing
                     // from the printed bundle.
-                    let image = store.image(for: attachment)
+                    let image: UIImage? = store.image(for: attachment)
                     pageNumber += 1
                     beginPage()
 
@@ -507,14 +508,22 @@ enum ExportService {
                 // Invoice files that no longer open are marked in the
                 // list below instead of being promised and then
                 // silently absent from the merged pages.
-                let unreadableCount = pdfAttachments.filter {
-                    PDFDocument(url: store.attachmentURL(for: $0.attachment)) == nil
-                }.count
+                var unreadableCount: Int = 0
+                for item in pdfAttachments {
+                    let url: URL = store.attachmentURL(for: item.attachment)
+                    if PDFDocument(url: url) == nil {
+                        unreadableCount += 1
+                    }
+                }
                 drawText("PDF 发票附件", in: CGRect(x: margin, y: y + 120, width: contentWidth, height: 36),
                          font: UIFont.boldSystemFont(ofSize: 26), color: teal, alignment: .center)
-                drawText(unreadableCount == 0
-                            ? "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件"
-                            : "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件，其中 \(unreadableCount) 个已损坏无法附上（清单里已标注）",
+                let subtitle: String
+                if unreadableCount == 0 {
+                    subtitle = "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件"
+                } else {
+                    subtitle = "以下页面为导入的 PDF 发票原件，共 \(pdfAttachments.count) 个文件，其中 \(unreadableCount) 个已损坏无法附上（清单里已标注）"
+                }
+                drawText(subtitle,
                          in: CGRect(x: margin, y: y + 168, width: contentWidth, height: 20),
                          font: UIFont.systemFont(ofSize: 12), color: secondary, alignment: .center)
                 var listY = y + 220
@@ -525,8 +534,10 @@ enum ExportService {
                         beginPage()
                         listY = y + 20
                     }
-                    let readable = PDFDocument(url: store.attachmentURL(for: item.attachment)) != nil
-                    drawText("\(item.index). \(item.expense.title) · \(item.expense.amount.currencyText) · \(item.attachment.originalName)\(readable ? "" : "（文件损坏，未能附上）")",
+                    let itemURL: URL = store.attachmentURL(for: item.attachment)
+                    let readable: Bool = PDFDocument(url: itemURL) != nil
+                    let suffix: String = readable ? "" : "（文件损坏，未能附上）"
+                    drawText("\(item.index). \(item.expense.title) · \(item.expense.amount.currencyText) · \(item.attachment.originalName)\(suffix)",
                              in: CGRect(x: margin + 40, y: listY, width: contentWidth - 80, height: 20),
                              font: UIFont.systemFont(ofSize: 12), color: ink, alignment: .center)
                     listY += 28

@@ -254,9 +254,14 @@ final class ExpenseStore: ObservableObject {
     /// silently drop the voucher page.
     func attachmentFileIsPresent(_ attachment: ExpenseAttachment) -> Bool {
         let url = attachmentURL(for: attachment)
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              attributes[.type] as? FileAttributeType != .typeDirectory,
-              let size = attributes[.size] as? NSNumber else {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return false
+        }
+        let fileType: FileAttributeType? = attributes[.type] as? FileAttributeType
+        if fileType == .typeDirectory {
+            return false
+        }
+        guard let size = attributes[.size] as? NSNumber else {
             return false
         }
         return size.intValue > 0
@@ -803,7 +808,8 @@ extension ExpenseStore {
             // Replace a missing or empty (truncated) file with the
             // backup copy; keeping the empty shell would leave the
             // voucher broken even though the backup had it intact.
-            let existingSize = (try? fileManager.attributesOfItem(atPath: url.path))?[.size] as? NSNumber
+            let existingAttributes: [FileAttributeKey: Any]? = try? fileManager.attributesOfItem(atPath: url.path)
+            let existingSize: NSNumber? = existingAttributes?[.size] as? NSNumber
             if existingSize == nil || existingSize?.intValue == 0 {
                 try? fileData.write(to: url, options: .atomic)
                 thumbnailCache.removeAllObjects()
@@ -813,12 +819,19 @@ extension ExpenseStore {
         // Drop attachment entries whose file name is not a plain
         // name (path traversal in a crafted backup); the record
         // itself is kept and will show as 无凭证 instead.
-        let restoredExpenses: [Expense] = backup.expenses.map { expense in
-            var expense = expense
-            expense.attachments = expense.attachments.filter {
-                !$0.fileName.isEmpty && ($0.fileName as NSString).lastPathComponent == $0.fileName
+        var restoredExpenses: [Expense] = []
+        restoredExpenses.reserveCapacity(backup.expenses.count)
+        for original in backup.expenses {
+            var expense: Expense = original
+            var keptAttachments: [ExpenseAttachment] = []
+            for attachment in expense.attachments {
+                let plainName: String = (attachment.fileName as NSString).lastPathComponent
+                if !attachment.fileName.isEmpty, plainName == attachment.fileName {
+                    keptAttachments.append(attachment)
+                }
             }
-            return expense
+            expense.attachments = keptAttachments
+            restoredExpenses.append(expense)
         }
 
         var added = 0
